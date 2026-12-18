@@ -1,0 +1,8 @@
+node_modules/
+.state/
+.auth/
+.env*
+*.local.json
+reports/
+plugins/*
+!plugins/README.md

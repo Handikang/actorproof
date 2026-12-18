@@ -1,0 +1,429 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  State,
+  inspectState,
+  key,
+  pool,
+  purgeJournal,
+  unlockRun,
+} from "../core/state.ts";
+import { DiagnosticError, runner, passed } from "../core/runner.ts";
+import { runScenario } from "../core/kit.ts";
+import {
+  EvidenceCollector,
+  listFailures,
+  redactText,
+  sanitizePath,
+} from "../core/evidence.ts";
+import { attachUiGuard } from "../drivers/browser.ts";
+import {
+  accounts,
+  example,
+  approval,
+  privacy,
+  scope,
+} from "../examples/approval.ts";
+function setup(t: import("node:test").TestContext) {
+  const state = new State(":memory:");
+  t.after(() => state.close());
+  const p = pool(state, accounts),
+    s = scope(),
+    { adapter, data } = example();
+  const run = () => runner(state).execute(s, p, adapter, approval);
+  return { state, s, p, adapter, data, run };
+}
+test("two actors: non-greedy assignment and cleanup", async (t) => {
+  const { run, data } = setup(t);
+  assert.ok(passed(await run()));
+  assert.equal(data.size, 0);
+});
+test("three actors: third party cannot read", async (t) => {
+  const { state, s, p, adapter } = setup(t);
+  assert.ok(passed(await runner(state).execute(s, p, adapter, privacy)));
+});
+test("whole group or nothing, busy pool blocks", async (t) => {
+  const { s, p, run } = setup(t);
+  const leases = await p.acquire(s, approval.roles);
+  assert.equal((await run()).reason, "pool");
+  await p.release(s, Object.values(leases), "available");
+  assert.ok(passed(await run()));
+});
+test("wrong identity is blocked and quarantined", async (t) => {
+  const { adapter, run } = setup(t);
+  adapter.subject = async () => "wrong";
+  assert.equal((await run()).reason, "identity");
+  assert.equal((await run()).reason, "pool");
+});
+test("read-only environment blocks writes", async (t) => {
+  const { state, p, s, adapter } = setup(t);
+  const result = await runner(state).execute(
+    { ...s, target: { ...s.target, mode: "read" } },
+    p,
+    adapter,
+    approval,
+  );
+  assert.equal(result.reason, "target");
+});
+test("assertion failure cleans resources without reporting secrets", async (t) => {
+  const { state, p, s, adapter, data } = setup(t);
+  const result = await runner(state).execute(s, p, adapter, {
+    ...approval,
+    async run({ author }) {
+      await author.submit();
+      throw Error("sensitive");
+    },
+  });
+  assert.equal(result.outcome, "failed");
+  assert.equal(data.size, 0);
+  assert.ok(!JSON.stringify(result).includes("sensitive"));
+});
+test("pending cleanup fails gate and keeps journal", async (t) => {
+  const { adapter, run, state } = setup(t);
+  adapter.cleanup = async () => {
+    throw Error();
+  };
+  const r = await run();
+  assert.equal(r.cleanup, "pending");
+  assert.ok(!passed(r));
+  assert.equal(state.db.prepare("SELECT * FROM journal").all().length, 1);
+});
+test("timeout quarantines until reconciliation", async (t) => {
+  const { state, p, s, adapter } = setup(t);
+  const r = await runner(state, 25).execute(s, p, adapter, {
+    ...approval,
+    async run() {
+      await new Promise((r) => setTimeout(r, 60));
+    },
+  });
+  assert.equal(r.cleanup, "pending");
+  assert.equal(r.reason, "cancelled");
+});
+test("blocked repeat cannot delete previous unresolved resources", async (t) => {
+  const { run, adapter, data } = setup(t);
+  const cleanup = adapter.cleanup;
+  adapter.cleanup = async () => {
+    throw Error();
+  };
+  await run();
+  adapter.cleanup = cleanup;
+  const r = await run();
+  assert.equal(r.outcome, "blocked");
+  assert.equal(r.cleanup, "pending");
+  assert.equal(data.size, 1);
+});
+test("reconcile returning null cleans journal and returns accounts", async (t) => {
+  const { state, p, s, adapter, data } = setup(t);
+  let reconciled = 0;
+  adapter.reconcile = async () => {
+    reconciled++;
+    return null;
+  };
+  const r = await runner(state).execute(s, p, adapter, {
+    ...approval,
+    async run({ author }) {
+      const openOrig = author.submit;
+      assert.ok(openOrig);
+      throw Error("fail before bind");
+    },
+  });
+  assert.equal(r.outcome, "failed");
+  assert.equal(r.cleanup, "clean");
+  assert.equal(reconciled, 0);
+  // Now test reserve without bind
+  const s2 = scope();
+  const res2 = await runner(state).execute(s2, p, adapter, {
+    id: "reserve-only",
+    mode: "write",
+    roles: { author: { capabilities: ["submit"] } },
+    async run() {
+      // Trigger reserve via adapter.open journal? Use custom adapter below.
+    },
+  });
+  assert.ok(passed(res2));
+  // Explicit reserve without bind via adapter
+  let reservedMarker = "";
+  const r3 = await runner(state).execute(
+    scope(),
+    p,
+    {
+      ...adapter,
+      async open(sc, l, j) {
+        const base = await adapter.open(sc, l, j);
+        return {
+          ...base,
+          async submit() {
+            reservedMarker = await j.reserve("form", l.accountRef);
+            throw Error("abort before bind");
+          },
+        };
+      },
+    },
+    {
+      ...approval,
+      async run({ author }) {
+        await author.submit();
+      },
+    },
+  );
+  assert.equal(r3.outcome, "failed");
+  assert.equal(r3.cleanup, "clean");
+  assert.equal(reconciled, 1);
+  assert.ok(reservedMarker);
+  assert.equal(data.size, 0);
+  assert.equal(inspectState(state).journal.length, 0);
+  assert.equal(inspectState(state).locks.length, 0);
+});
+test("reconcile returning resource deletes leaked item and clears journal", async (t) => {
+  const { state, p, adapter, data } = setup(t);
+  let marker = "";
+  const r = await runner(state).execute(
+    scope(),
+    p,
+    {
+      ...adapter,
+      async open(sc, l, j) {
+        const base = await adapter.open(sc, l, j);
+        return {
+          ...base,
+          async submit() {
+            marker = await j.reserve("form", l.accountRef);
+            data.set(marker, { owner: l.accountRef, status: "new" });
+            throw Error("crash before bind");
+          },
+        };
+      },
+    },
+    {
+      ...approval,
+      async run({ author }) {
+        await author.submit();
+      },
+    },
+  );
+  assert.equal(r.outcome, "failed");
+  assert.equal(r.cleanup, "clean");
+  assert.equal(data.size, 0);
+  assert.equal(inspectState(state).journal.length, 0);
+});
+test("cleanup failure on one resource continues cleaning remaining resources", async (t) => {
+  const { state, p, s, adapter, data } = setup(t);
+  const origCleanup = adapter.cleanup;
+  const ids: string[] = [];
+  adapter.cleanup = async (sc, res) => {
+    if (res.id === ids[1]) throw Error("first reverse cleanup fails");
+    return origCleanup(sc, res);
+  };
+  const r = await runner(state).execute(s, p, adapter, {
+    ...approval,
+    async run({ author }) {
+      ids.push(await author.submit());
+      ids.push(await author.submit());
+    },
+  });
+  assert.equal(r.outcome, "passed");
+  assert.equal(r.cleanup, "pending");
+  assert.equal(data.has(ids[0]), false);
+  assert.equal(data.has(ids[1]), true);
+  assert.equal(inspectState(state).journal.length, 1);
+});
+test("timeout still attempts best-effort cleanup of bound resources", async (t) => {
+  const { state, p, s, adapter, data } = setup(t);
+  const r = await runner(state, 40, 2000).execute(s, p, adapter, {
+    ...approval,
+    async run({ author }) {
+      await author.submit();
+      await new Promise((resolve) => setTimeout(resolve, 120));
+    },
+  });
+  assert.equal(r.reason, "cancelled");
+  assert.equal(r.cleanup, "pending");
+  assert.equal(data.size, 0);
+  assert.equal(inspectState(state).journal.length, 0);
+});
+test("pool release rolls back atomically if any lease is missing", async (t) => {
+  const { state, s, p } = setup(t);
+  const leases = await p.acquire(s, approval.roles);
+  const list = Object.values(leases);
+  state.db.prepare("DELETE FROM locks WHERE lease=?").run(list[1].leaseId);
+  await assert.rejects(p.release(s, list, "available"), /release lost/);
+  assert.equal(inspectState(state).locks.length, 1);
+});
+test("State creates nested parent directories automatically", () => {
+  const dir = mkdtempSync(join(tmpdir(), "matp-state-"));
+  try {
+    const dbFile = join(dir, "nested", "runs.db");
+    const state = new State(dbFile);
+    try {
+      assert.deepEqual(inspectState(state), { locks: [], journal: [] });
+    } finally {
+      state.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+test("DiagnosticError exposes safe code while normal Error stays hidden", async (t) => {
+  const { state, p, s, adapter } = setup(t);
+  const captured: Array<{ stage: string; error: unknown }> = [];
+  const r1 = await runner(state, 60000, 10000, (stage, error) =>
+    captured.push({ stage, error }),
+  ).execute(s, p, adapter, {
+    ...approval,
+    async run() {
+      throw new DiagnosticError("ASSERT_STATUS", "secret token leaked");
+    },
+  });
+  assert.equal(r1.outcome, "failed");
+  assert.equal(r1.reason, "scenario:ASSERT_STATUS");
+  assert.ok(!JSON.stringify(r1).includes("secret token leaked"));
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].stage, "scenario");
+});
+test("unlockRun blocks on unresolved journal until purged", async (t) => {
+  const { state, p, s } = setup(t);
+  const leases = await p.acquire(s, approval.roles);
+  const list = Object.values(leases);
+  await p.release(s, list, "quarantine");
+  state.db
+    .prepare("INSERT INTO journal VALUES(?,?,?,?,NULL)")
+    .run("m-1", key(s), "form", list[0].accountRef);
+  assert.throws(
+    () => unlockRun(state, s.runId),
+    /unresolved journal exists/,
+  );
+  assert.deepEqual(purgeJournal(state, "m-1"), { deleted: 1 });
+  assert.deepEqual(unlockRun(state, s.runId), { released: 2 });
+  assert.deepEqual(inspectState(state), { locks: [], journal: [] });
+});
+test("runScenario helper executes scenario with minimal boilerplate", async () => {
+  const { adapter, data } = example();
+  const result = await runScenario({
+    target: scope().target,
+    accounts,
+    adapter,
+    scenario: approval,
+    dbPath: ":memory:",
+  });
+  assert.ok(passed(result));
+  assert.equal(data.size, 0);
+});
+test("attachUiGuard captures pageerror, console.error, and 5xx while stripping query params", () => {
+  const page = new EventEmitter();
+  const guard = attachUiGuard(page, {
+    ignoreConsole: [/ignored-warning/],
+    ignoreUrls: [/\/health/],
+  });
+  guard.assertClean();
+
+  page.emit("console", { type: () => "log", text: () => "normal log" });
+  page.emit("console", { type: () => "error", text: () => "ignored-warning" });
+  page.emit("response", {
+    status: () => 200,
+    url: () => "http://127.0.0.1/api/ok",
+    request: () => ({ method: () => "GET" }),
+  });
+  page.emit("response", {
+    status: () => 503,
+    url: () => "http://127.0.0.1/health",
+    request: () => ({ method: () => "GET" }),
+  });
+  assert.equal(guard.issues().length, 0);
+
+  page.emit("pageerror", new TypeError("Cannot read properties of undefined"));
+  page.emit("console", { type: () => "error", text: () => "Unhandled store error" });
+  page.emit("response", {
+    status: () => 500,
+    url: () => "http://127.0.0.1/api/v1/projects?token=secret",
+    request: () => ({ method: () => "POST" }),
+  });
+
+  const issues = guard.issues();
+  assert.equal(issues.length, 3);
+  assert.equal(issues[0].kind, "pageerror");
+  assert.equal(issues[1].kind, "console");
+  assert.equal(issues[2].kind, "http5xx");
+  assert.equal(issues[2].detail, "POST /api/v1/projects -> 500");
+  assert.ok(!issues[2].detail.includes("secret"));
+
+  assert.throws(
+    () => guard.assertClean(),
+    (e: unknown) =>
+      e instanceof DiagnosticError && e.code === "UI_RUNTIME_ERROR",
+  );
+
+  guard.clear();
+  assert.equal(guard.issues().length, 0);
+  guard.dispose();
+  page.emit("pageerror", new Error("after dispose"));
+  assert.equal(guard.issues().length, 0);
+});
+test("EvidenceCollector redacts secrets, limits traces, and writes failure report", async () => {
+  assert.equal(
+    redactText("Authorization: Bearer abc.def.ghi password=123"),
+    "Authorization: Bearer [REDACTED] password=[REDACTED]",
+  );
+  assert.equal(
+    sanitizePath("/api/v1/projects?token=secret123&page=1"),
+    "/api/v1/projects?token=%5BREDACTED%5D&page=1",
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), "matp-ev-"));
+  try {
+    const collector = new EvidenceCollector(2);
+    for (const i of [1, 2, 3]) {
+      collector.recordTrace({
+        timestamp: `2026-01-01T00:00:0${i}Z`,
+        role: "A",
+        method: "GET",
+        path: `/api/v1/items/${i}?token=secret`,
+        httpStatus: 200,
+        durationMs: 5,
+      });
+    }
+    collector.recordError(
+      "scenario",
+      new DiagnosticError("ASSERT_FAIL", "Bearer xyz failed"),
+    );
+    collector.setUiIssues("A", [{ kind: "console", detail: "boom" }]);
+    const shot = await collector.captureScreenshot(join(dir, "r-1"), "A", {
+      async screenshot() {
+        // simulate screenshot call
+      },
+    });
+    assert.ok(shot?.endsWith("ui-A.png"));
+
+    const reportPath = await collector.flush({
+      runId: "r-1",
+      caseId: "CASE-1",
+      caseName: "sample",
+      result: {
+        outcome: "failed",
+        cleanup: "clean",
+        runId: "r-1",
+        attempt: 1,
+        reason: "scenario:ASSERT_FAIL",
+      },
+      baseDir: dir,
+      screenshots: shot ? [shot] : [],
+    });
+
+    const parsed = JSON.parse(readFileSync(reportPath, "utf8"));
+    assert.equal(parsed.traces.length, 2);
+    assert.ok(parsed.traces[0].path.includes("items/2"));
+    assert.ok(!parsed.traces[0].path.includes("secret"));
+    assert.equal(parsed.errors[0].code, "ASSERT_FAIL");
+    assert.ok(!parsed.errors[0].message.includes("xyz"));
+    assert.equal(parsed.uiIssues.A.length, 1);
+
+    const listed = listFailures(dir, 5);
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].caseId, "CASE-1");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

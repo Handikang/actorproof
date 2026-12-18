@@ -1,0 +1,40 @@
+{
+  "name": "actorproof",
+  "version": "0.2.0",
+  "description": "Zero-dependency multi-actor E2E test runtime with transactional account pooling, two-phase cleanup, UI runtime guards, and AI-ready failure forensics",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "cli": "node core/cli.ts",
+    "list": "node core/cli.ts list",
+    "run": "node core/cli.ts run",
+    "test": "node --test tests/*.test.ts",
+    "test:unit": "node --test tests/core.test.ts tests/http.test.ts tests/plugin.test.ts",
+    "test:browser": "node --test tests/browser.test.ts",
+    "check": "tsc --noEmit",
+    "demo": "node examples/demo.ts",
+    "state:status": "node core/cli.ts status",
+    "state:unlock": "node core/cli.ts unlock",
+    "state:purge": "node core/cli.ts purge",
+    "state:failures": "node core/cli.ts failures",
+    "format": "prettier --write core drivers examples tests contracts.ts package.json tsconfig.json"
+  },
+  "keywords": [
+    "e2e",
+    "multi-actor",
+    "playwright",
+    "testing",
+    "rbac",
+    "sqlite",
+    "ai-testing"
+  ],
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "playwright": "^1.66.0",
+    "prettier": "^3.10.3",
+    "typescript": "5.9"
+  },
+  "engines": {
+    "node": ">=24.13.0"
+  }
+}
