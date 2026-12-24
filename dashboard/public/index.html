@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>actorproof 管理平台</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-mark">AP</div>
+          <div>
+            <div class="brand-title">actorproof</div>
+            <div class="brand-sub">Multi-Actor E2E Console</div>
+          </div>
+        </div>
+
+        <nav class="nav" id="mainNav">
+          <button class="nav-item active" data-view="overview">
+            <span class="nav-dot"></span>总览看板
+          </button>
+          <button class="nav-item" data-view="plugins">
+            <span class="nav-dot"></span>插件与调度
+            <span class="nav-badge" id="navPluginCount">0</span>
+          </button>
+          <button class="nav-item" data-view="state">
+            <span class="nav-dot"></span>账号锁与账本
+            <span class="nav-badge warn" id="navStateCount">0</span>
+          </button>
+          <button class="nav-item" data-view="failures">
+            <span class="nav-dot"></span>失败取证
+            <span class="nav-badge danger" id="navFailureCount">0</span>
+          </button>
+          <button class="nav-item" data-view="history">
+            <span class="nav-dot"></span>运行历史
+            <span class="nav-badge" id="navRunCount">0</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <label class="toggle-row">
+            <input type="checkbox" id="autoRefreshToggle" checked />
+            <span>5 秒自动刷新状态</span>
+          </label>
+          <div class="status-line" id="serverStatus">已连接本地服务</div>
+        </div>
+      </aside>
+
+      <main class="main-area">
+        <header class="topbar">
+          <div>
+            <h1 class="page-title" id="pageTitle">总览看板</h1>
+            <p class="page-desc" id="pageDesc">实时查看多角色测试插件、SQLite 账号锁、清理账本与取证报告</p>
+          </div>
+          <div class="topbar-actions">
+            <span class="pill running hidden" id="activeRunsPill">运行中: 0</span>
+            <button class="btn secondary" id="refreshBtn">刷新数据</button>
+          </div>
+        </header>
+
+        <!-- View 1: Overview -->
+        <section class="view active" id="view-overview">
+          <div class="kpi-grid" id="overviewKpis"></div>
+
+          <div class="two-col">
+            <div class="card">
+              <div class="card-header">
+                <h2>已发现插件</h2>
+                <button class="btn ghost small" data-jump="plugins">前往调度</button>
+              </div>
+              <div id="overviewPlugins" class="list-stack"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2>最近失败取证</h2>
+                <button class="btn ghost small" data-jump="failures">全部取证</button>
+              </div>
+              <div id="overviewFailures" class="list-stack"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>最近运行记录</h2>
+              <button class="btn ghost small" data-jump="history">查看全部</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>状态</th>
+                    <th>插件</th>
+                    <th>用例</th>
+                    <th>耗时</th>
+                    <th>开始时间</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="overviewRecentRuns"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 2: Plugins & Runner -->
+        <section class="view" id="view-plugins">
+          <div class="plugins-layout">
+            <div class="card plugin-list-card">
+              <div class="card-header">
+                <h2>插件列表</h2>
+              </div>
+              <div id="pluginList" class="list-stack"></div>
+            </div>
+
+            <div class="plugin-detail-col">
+              <div class="card">
+                <div class="card-header wrap">
+                  <div>
+                    <h2 id="selectedPluginName">请选择插件</h2>
+                    <p class="muted small-text" id="selectedPluginDesc"></p>
+                  </div>
+                  <div class="btn-group">
+                    <button class="btn secondary" id="runAllBtn" disabled>运行全部用例</button>
+                    <button class="btn primary" id="runSelectedBtn" disabled>运行选中用例</button>
+                  </div>
+                </div>
+
+                <div class="run-options-bar">
+                  <select class="select" id="optProfile" title="选择环境预设">
+                    <option value="">无环境预设 (手动参数)</option>
+                  </select>
+                  <label class="checkbox-pill">
+                    <input type="checkbox" id="optLocal" />
+                    <span>--local</span>
+                  </label>
+                  <label class="checkbox-pill">
+                    <input type="checkbox" id="optDirect" />
+                    <span>--direct</span>
+                  </label>
+                  <input class="input sm" id="optOrigin" placeholder="--origin (可选)" />
+                  <input class="input sm" id="optUiOrigin" placeholder="--ui-origin (可选)" />
+                  <input class="input sm" id="optApiPrefix" placeholder="--api-prefix (可选)" />
+                  <button class="btn secondary small" id="saveProfileBtn" title="将当前参数保存到 actorproof.local.json">存为预设</button>
+                </div>
+
+                <div class="filter-bar">
+                  <input class="input" id="caseSearchInput" placeholder="搜索用例 ID、名称或描述..." />
+                  <select class="select" id="caseModeFilter">
+                    <option value="all">全部模式</option>
+                    <option value="read">仅 read</option>
+                    <option value="write">仅 write</option>
+                    <option value="ui">仅 needsUi</option>
+                  </select>
+                </div>
+
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th style="width: 36px"><input type="checkbox" id="selectAllCases" /></th>
+                        <th>ID</th>
+                        <th>名称</th>
+                        <th>模式</th>
+                        <th>角色</th>
+                        <th>描述</th>
+                      </tr>
+                    </thead>
+                    <tbody id="pluginCasesBody"></tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="card terminal-card">
+                <div class="card-header">
+                  <div class="terminal-title-row">
+                    <h2>实时执行终端</h2>
+                    <span class="pill muted" id="liveRunStatus">空闲</span>
+                    <span class="mono muted small-text" id="liveRunId"></span>
+                  </div>
+                  <div class="btn-group">
+                    <button class="btn danger small hidden" id="stopRunBtn">停止运行</button>
+                    <button class="btn ghost small" id="copyLogBtn">复制日志</button>
+                    <button class="btn ghost small" id="clearLogBtn">清空</button>
+                  </div>
+                </div>
+                <div class="case-results-strip hidden" id="liveCaseResults"></div>
+                <pre class="terminal-output" id="liveTerminal">选择插件与用例后点击“运行”，实时输出将显示在此处。</pre>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 3: Locks & Journal -->
+        <section class="view" id="view-state">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>SQLite 账号锁 (locks)</h2>
+                <p class="muted small-text" id="stateDbPath"></p>
+              </div>
+              <button class="btn secondary small" id="refreshStateBtn">立即刷新</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>状态</th>
+                    <th>账号 Subject</th>
+                    <th>租约 Lease</th>
+                    <th>Run 标识</th>
+                    <th>心跳空闲</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="locksTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>两阶段清理账本 (journal)</h2>
+                <p class="muted small-text">仅在人工确认远端测试资源已清理后，再执行 Purge 清除账本记录</p>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Marker</th>
+                    <th>资源类型 (Kind)</th>
+                    <th>Owner</th>
+                    <th>已绑定 Resource</th>
+                    <th>Run 标识</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="journalTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 4: Failure Forensics -->
+        <section class="view" id="view-failures">
+          <div class="failures-layout">
+            <div class="card failure-list-card">
+              <div class="card-header">
+                <h2>取证报告列表</h2>
+              </div>
+              <div id="failureList" class="list-stack"></div>
+            </div>
+
+            <div class="card failure-detail-card" id="failureDetailPanel">
+              <div class="empty-state">请从左侧选择一条失败取证记录查看详情</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 5: Run History -->
+        <section class="view" id="view-history">
+          <div class="card">
+            <div class="card-header">
+              <h2>全部运行历史</h2>
+              <div class="muted small-text" id="historyStatsText"></div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>状态</th>
+                    <th>插件</th>
+                    <th>用例</th>
+                    <th>参数</th>
+                    <th>耗时</th>
+                    <th>退出码</th>
+                    <th>开始时间</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="historyTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card hidden" id="historyLogCard">
+            <div class="card-header">
+              <div>
+                <h2 id="historyLogTitle">运行日志</h2>
+                <p class="mono muted small-text" id="historyLogMeta"></p>
+              </div>
+              <div class="btn-group">
+                <button class="btn primary small" id="rerunHistoryBtn">按原参数重跑</button>
+                <button class="btn ghost small" id="closeHistoryLogBtn">关闭</button>
+              </div>
+            </div>
+            <pre class="terminal-output" id="historyLogOutput"></pre>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Screenshot Lightbox -->
+    <div class="lightbox hidden" id="lightbox">
+      <div class="lightbox-inner">
+        <div class="lightbox-bar">
+          <span class="mono" id="lightboxCaption"></span>
+          <button class="btn secondary small" id="closeLightboxBtn">关闭</button>
+        </div>
+        <img id="lightboxImg" alt="failure screenshot" />
+      </div>
+    </div>
+
+    <!-- Toast Container -->
+    <div class="toast-stack" id="toastStack"></div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

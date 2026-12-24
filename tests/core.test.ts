@@ -427,3 +427,106 @@ test("EvidenceCollector redacts secrets, limits traces, and writes failure repor
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("trackResource, runScenario auto-evidence, definePlugin, and profile config work together", async () => {
+  const { definePlugin, trackResource } = await import("../core/kit.ts");
+  const { loadConfig, resolveProfile } = await import("../core/config.ts");
+
+  const dir = mkdtempSync(join(tmpdir(), "matp-dx-"));
+  try {
+    // 1. trackResource reserves and binds in one helper
+    const reserved: string[] = [];
+    const bound: Array<{ marker: string; id: string }> = [];
+    const res = await trackResource(
+      {
+        async reserve(kind, owner) {
+          reserved.push(`${kind}:${owner}`);
+          return "m-100";
+        },
+        async bind(marker, resource) {
+          bound.push({ marker, id: resource.id });
+        },
+      },
+      "project",
+      "user-a",
+      async (marker) => `proj-${marker}`,
+    );
+    assert.equal(res.id, "proj-m-100");
+    assert.deepEqual(reserved, ["project:user-a"]);
+    assert.deepEqual(bound, [{ marker: "m-100", id: "proj-m-100" }]);
+
+    // 2. runScenario automatically writes failure report when failuresDir is set
+    const failDir = join(dir, "failures");
+    const { adapter } = example();
+    const failResult = await runScenario({
+      target: scope().target,
+      accounts,
+      adapter,
+      scenario: {
+        ...approval,
+        async run() {
+          throw new DiagnosticError("BOOM", "failed on purpose");
+        },
+      },
+      caseName: "auto-ev",
+      dbPath: ":memory:",
+      failuresDir: failDir,
+    });
+    assert.equal(failResult.outcome, "failed");
+    assert.ok(failResult.evidencePath);
+    assert.equal(listFailures(failDir, 5).length, 1);
+
+    // 3. definePlugin factory handles list & case filtering
+    const p = definePlugin({
+      name: "mini",
+      description: "mini plugin",
+      cases: [
+        {
+          id: "M-1",
+          name: "alpha",
+          mode: "read",
+          description: "alpha check",
+          run: async () => true,
+        },
+        {
+          id: "M-2",
+          name: "beta",
+          mode: "write",
+          description: "beta check",
+          run: async () => false,
+        },
+      ],
+    });
+    assert.equal(p.list().length, 2);
+    assert.equal(await p.run({ cases: ["alpha"] }), true);
+    assert.equal(await p.run({ cases: ["beta"] }), false);
+
+    // 4. loadConfig & resolveProfile merge base and local profiles
+    const { writeFileSync } = await import("node:fs");
+    writeFileSync(
+      join(dir, "actorproof.config.json"),
+      JSON.stringify({
+        defaultProfile: "dev",
+        profiles: {
+          dev: { local: true, apiPrefix: "/api/v1" },
+        },
+      }),
+    );
+    writeFileSync(
+      join(dir, "actorproof.local.json"),
+      JSON.stringify({
+        profiles: {
+          dev: { direct: true },
+        },
+      }),
+    );
+    const cfg = loadConfig(dir);
+    const resolved = resolveProfile(cfg);
+    assert.equal(resolved.name, "dev");
+    assert.equal(resolved.profile.local, true);
+    assert.equal(resolved.profile.direct, true);
+    assert.equal(resolved.profile.apiPrefix, "/api/v1");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

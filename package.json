@@ -6,10 +6,12 @@
   "type": "module",
   "scripts": {
     "cli": "node core/cli.ts",
+    "init": "node core/cli.ts init",
+    "dashboard": "node dashboard/server.ts",
     "list": "node core/cli.ts list",
     "run": "node core/cli.ts run",
     "test": "node --test tests/*.test.ts",
-    "test:unit": "node --test tests/core.test.ts tests/http.test.ts tests/plugin.test.ts",
+    "test:unit": "node --test tests/core.test.ts tests/http.test.ts tests/auth.test.ts tests/plugin.test.ts tests/suite.test.ts tests/dashboard.test.ts",
     "test:browser": "node --test tests/browser.test.ts",
     "check": "tsc --noEmit",
     "demo": "node examples/demo.ts",
@@ -17,7 +19,7 @@
     "state:unlock": "node core/cli.ts unlock",
     "state:purge": "node core/cli.ts purge",
     "state:failures": "node core/cli.ts failures",
-    "format": "prettier --write core drivers examples tests contracts.ts package.json tsconfig.json"
+    "format": "prettier --write index.ts core drivers dashboard examples tests contracts.ts package.json tsconfig.json"
   },
   "keywords": [
     "e2e",

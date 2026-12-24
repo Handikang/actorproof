@@ -1,73 +1,47 @@
-import type { PluginCaseSummary, TestPlugin } from "../../contracts.ts";
-import { runScenario } from "../../core/kit.ts";
-import { passed } from "../../core/runner.ts";
+import assert from "node:assert/strict";
+import { defineSuite } from "../../index.ts";
 import { accounts, approval, example, privacy, scope } from "../approval.ts";
 
-const scenarios = [
-  {
-    id: approval.id,
-    name: "approve",
-    description: "Two-actor approval workflow with non-greedy pool allocation",
-    scenario: approval,
-  },
-  {
-    id: privacy.id,
-    name: "privacy",
-    description: "Three-actor isolation check ensuring third-party cannot read",
-    scenario: privacy,
-  },
-] as const;
-
-export const plugin: TestPlugin = {
+const suite = defineSuite({
   name: "demo-saas",
   description: "Built-in zero-dependency multi-actor approval & isolation demo",
-  list(): readonly PluginCaseSummary[] {
-    return scenarios.map((s) => ({
-      id: s.id,
-      name: s.name,
-      mode: s.scenario.mode,
-      roles: Object.keys(s.scenario.roles),
-      needsUi: false,
-      description: s.description,
-    }));
+  setup() {
+    return {
+      target: scope().target,
+      accounts,
+      adapter: example().adapter,
+      dbPath: ":memory:",
+    };
   },
-  async run(options) {
-    const needles = options.cases.map((c) => c.trim().toLowerCase()).filter(Boolean);
-    const selected = needles.length
-      ? scenarios.filter((s) =>
-          needles.some(
-            (n) => s.id.toLowerCase().includes(n) || s.name.toLowerCase().includes(n),
-          ),
-        )
-      : [...scenarios];
+})
+  .multi(
+    {
+      id: approval.id,
+      name: "approve",
+      mode: "write",
+      roles: approval.roles,
+      description: "Two-actor approval workflow with non-greedy pool allocation",
+    },
+    async ({ author, reviewer }) => {
+      const id = await author.submit();
+      reviewer.approve(id);
+      assert.equal(author.read(id), "approved");
+    },
+  )
+  .multi(
+    {
+      id: privacy.id,
+      name: "privacy",
+      mode: "write",
+      roles: privacy.roles,
+      description: "Three-actor isolation check ensuring third-party cannot read",
+    },
+    async ({ author, reviewer, observer }) => {
+      const id = await author.submit();
+      reviewer.approve(id);
+      assert.equal(author.read(id), "approved");
+      assert.equal(observer.read(id), undefined);
+    },
+  );
 
-    if (!selected.length) {
-      console.error(`No matching demo-saas cases for [${options.cases.join(", ")}]`);
-      return false;
-    }
-
-    let passedCount = 0;
-    for (const item of selected) {
-      const { adapter } = example();
-      const base = scope();
-      const result =
-        item.scenario === approval
-          ? await runScenario({
-              target: base.target,
-              accounts,
-              adapter,
-              scenario: approval,
-            })
-          : await runScenario({
-              target: base.target,
-              accounts,
-              adapter,
-              scenario: privacy,
-            });
-      console.log(JSON.stringify({ scenario: item.id, ...result }));
-      if (passed(result)) passedCount++;
-    }
-    console.log(`Summary: ${passedCount}/${selected.length} passed`);
-    return passedCount === selected.length;
-  },
-};
+export const plugin = suite.toPlugin();

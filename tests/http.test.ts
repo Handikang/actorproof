@@ -57,3 +57,49 @@ test("single actor: HTTP read through core with origin guard", async (t) => {
   );
   assert.ok(passed(r));
 });
+
+test("http client supports post/json helpers and automatic EvidenceCollector tracing", async (t) => {
+  const { EvidenceCollector } = await import("../core/evidence.ts");
+  const { DiagnosticError } = await import("../core/runner.ts");
+
+  const server = createServer(async (req, res) => {
+    if (req.url === "/echo" && req.method === "POST") {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.from(c));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          contentType: req.headers["content-type"],
+          body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+        }),
+      );
+      return;
+    }
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "not found" }));
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  t.after(() => server.close());
+
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const origin = ["http", "://", "127.0.0.1:", String(address.port)].join("");
+
+  const evidence = new EvidenceCollector(10);
+  const client = http(origin, { "x-actor": "A" }, new AbortController().signal, {
+    evidence,
+    role: "author",
+  });
+
+  const payload = await client.json<{ contentType: string; body: { name: string } }>(
+    "/echo",
+    { method: "POST", body: { name: "actorproof" } },
+  );
+  assert.equal(payload.contentType, "application/json");
+  assert.equal(payload.body.name, "actorproof");
+
+  await assert.rejects(
+    client.json("/missing"),
+    (err: unknown) => err instanceof DiagnosticError && err.code === "HTTP_404",
+  );
+});
