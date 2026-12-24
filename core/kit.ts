@@ -29,6 +29,7 @@ export type RunScenarioOptions<R extends Roles, A> = {
   workerId?: string;
   attempt?: number;
   timeoutMs?: number;
+  signal?: AbortSignal;
   cleanupMs?: number;
   onError?: ErrorHandler;
 };
@@ -66,7 +67,7 @@ export async function runScenario<R extends Roles, A>(
     runId: randomUUID(),
     attempt: opts.attempt ?? 1,
     workerId: opts.workerId ?? "local",
-    signal: new AbortController().signal,
+    signal: opts.signal ?? new AbortController().signal,
     target: opts.target,
   };
 

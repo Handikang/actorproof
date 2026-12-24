@@ -16,6 +16,13 @@
   --font-mono: ui-monospace, "Cascadia Code", Consolas, "Courier New", monospace;
 }
 
+#aiTaskForm textarea { display: block; width: 100%; margin: 10px 0; padding: 12px; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; font: inherit; resize: vertical; }
+.ai-examples { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0; }
+.ai-error { color: var(--warn); }
+.ai-history-item { text-align: left; white-space: normal; }
+#aiMode { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px; max-width: 100%; }
+#view-ai a { color: #80b7ff; }
+
 * {
   box-sizing: border-box;
 }

@@ -18,6 +18,9 @@
         </div>
 
         <nav class="nav" id="mainNav">
+          <button class="nav-item" data-view="ai">
+            <span class="nav-dot"></span>一句话测试
+          </button>
           <button class="nav-item active" data-view="overview">
             <span class="nav-dot"></span>总览看板
           </button>
@@ -59,6 +62,29 @@
             <button class="btn secondary" id="refreshBtn">刷新数据</button>
           </div>
         </header>
+
+        <section class="view" id="view-ai">
+          <div class="card">
+            <div class="card-header"><h2>一句话生成并执行审批测试</h2></div>
+            <p class="muted">第一版仅支持内存审批示例：提交、审批、状态检查和读取权限隔离，不访问真实业务系统。</p>
+            <form id="aiTaskForm">
+              <label for="aiMode">生成方式</label>
+              <select id="aiMode">
+                <option value="demo">规则演示（无模型调用，支持下列三条需求）</option>
+                <option value="model">AI 模型（服务端配置后支持自由文本）</option>
+              </select>
+              <p id="aiModelStatus" class="muted small-text"></p>
+              <label for="aiRequirement">测试需求</label>
+              <textarea id="aiRequirement" rows="4" maxlength="2000" required></textarea>
+              <div id="aiExamples" class="ai-examples"></div>
+              <button class="btn primary" id="aiSubmit" type="submit">生成计划并执行</button>
+              <button class="btn secondary hidden" id="aiCancel" type="button">取消任务</button>
+              <p id="aiRequestStatus" role="status" aria-live="polite"></p>
+            </form>
+          </div>
+          <div class="card"><div class="card-header"><h2>计划、执行与分析</h2></div><div id="aiTaskDetail" aria-live="polite"><p class="muted">输入需求开始测试。</p></div></div>
+          <div class="card"><div class="card-header"><h2>最近任务</h2></div><div id="aiTaskHistory" class="list-stack"></div></div>
+        </section>
 
         <!-- View 1: Overview -->
         <section class="view active" id="view-overview">
@@ -319,5 +345,6 @@
     <div class="toast-stack" id="toastStack"></div>
 
     <script type="module" src="/app.js"></script>
+    <script type="module" src="/ai.js"></script>
   </body>
 </html>

@@ -12,6 +12,8 @@
 
 ## Why actorproof?
 
+The first requirement-to-test workflow is available via `npm run ai:demo` or the dashboard's “一句话测试” page. It validates a structured plan, executes trusted in-memory approval actions, and reports assertion evidence and cleanup. Offline mode uses three explicitly labeled rule-based fixtures; model mode uses a configured Responses API for planning and evidence commentary. See [setup and scope](ai/README.md).
+
 Standard E2E frameworks (like bare Playwright) handle single-user browser clicks well, but break down when testing real-world multi-role systems or running unattended in AI coding loops:
 
 - **Account Contention & Session Bleed**: Concurrent runs steal each other's test accounts or leak cookies/storage across roles.

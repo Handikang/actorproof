@@ -10,6 +10,9 @@ import {
 import { dirname, extname, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { TaskService } from "../ai/workflow.ts";
+import { PlanError } from "../ai/plan.ts";
+import type { ModelConfig } from "../ai/provider.ts";
 import { loadConfig, type ActorproofConfig, type RunProfile } from "../core/config.ts";
 import type { FailureReport } from "../core/evidence.ts";
 import { listFailures } from "../core/evidence.ts";
@@ -29,6 +32,7 @@ export type DashboardServerOptions = {
   failuresDir?: string;
   pluginRoots?: readonly string[];
   cwd?: string;
+  aiModel?: ModelConfig;
 };
 
 type ActiveRun = {
@@ -170,6 +174,9 @@ export function createDashboardServer(
 
   const history = new RunHistoryStore(dbPath);
   history.markOrphanedRunningAsStopped();
+  const ai = new TaskService(resolve(dirname(dbPath), "ai"), {
+    dbPath, failuresDir, model: opts.aiModel,
+  });
 
   const activeRuns = new Map<string, ActiveRun>();
 
@@ -306,6 +313,33 @@ export function createDashboardServer(
     try {
       const method = req.method ?? "GET";
       const { pathname, searchParams } = parseRequestUrl(req.url);
+
+      if (method === "GET" && pathname === "/api/ai/context") {
+        sendJson(res, 200, ai.capabilities());
+        return;
+      }
+      if (pathname === "/api/ai/tasks") {
+        if (method === "GET") {
+          sendJson(res, 200, { tasks: ai.list().slice(0, 30) });
+          return;
+        }
+        if (method === "POST") {
+          const body = await readJsonBody(req);
+          sendJson(res, 202, { task: ai.start(body.requirement, body.mode ?? "demo") });
+          return;
+        }
+      }
+      const aiTaskMatch = pathname.match(/^\/api\/ai\/tasks\/([^/]+)(\/cancel)?$/);
+      if (aiTaskMatch) {
+        const task = ai.get(aiTaskMatch[1]);
+        if (!task) { sendJson(res, 404, { error: "Task not found" }); return; }
+        if (method === "GET" && !aiTaskMatch[2]) {
+          sendJson(res, 200, { task }); return;
+        }
+        if (method === "POST" && aiTaskMatch[2]) {
+          sendJson(res, 200, { cancelRequested: ai.cancel(task.id) }); return;
+        }
+      }
 
       // --- API: Overview ---
       if (method === "GET" && pathname === "/api/overview") {
@@ -631,7 +665,7 @@ export function createDashboardServer(
       serveStatic(res, pathname);
     } catch (err) {
       if (!res.headersSent) {
-        sendJson(res, 500, {
+        sendJson(res, err instanceof PlanError ? 400 : 500, {
           error: err instanceof Error ? err.message : String(err),
         });
       } else {
@@ -644,6 +678,7 @@ export function createDashboardServer(
     server,
     getActiveRunCount: () => activeRuns.size,
     async close() {
+      await ai.close();
       for (const active of activeRuns.values()) {
         active.stopRequested = true;
         active.child.kill();

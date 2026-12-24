@@ -1,4 +1,8 @@
 const VIEW_META = {
+  ai: {
+    title: "一句话测试",
+    desc: "需求 → 结构化计划 → 审批示例执行 → 证据分析",
+  },
   overview: {
     title: "总览看板",
     desc: "实时查看多角色测试插件、SQLite 账号锁、清理账本与取证报告",
