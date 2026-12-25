@@ -5,6 +5,10 @@
 export type {
   Actors,
   Adapter,
+  BatchCaseReport,
+  BatchRunReport,
+  DeployManifest,
+  ExternalCaseRef,
   Journal,
   Lease,
   Need,
@@ -17,6 +21,7 @@ export type {
   Runner,
   Scenario,
   Scope,
+  StepRecord,
   Target,
   TestPlugin,
 } from "./contracts.ts";
@@ -64,6 +69,7 @@ export {
   key,
   pool,
   purgeJournal,
+  targetKey,
   unlockRun,
   type Account,
   type JournalRow,
@@ -78,8 +84,17 @@ export {
   type FailureErrorEntry,
   type FailureReport,
   type ScreenshotTarget,
+  type StepMeta,
   type TraceEntry,
 } from "./core/evidence.ts";
+
+export {
+  buildBatchReport,
+  loadDeployManifest,
+  renderBatchReportMarkdown,
+  verifyDeployManifest,
+  writeBatchReports,
+} from "./core/reporter.ts";
 
 export {
   loadConfig,

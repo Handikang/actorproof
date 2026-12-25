@@ -116,7 +116,7 @@ export const plugin: TestPlugin = {
 | Command | Description |
 |---|---|
 | `npm run list` | Discover all built-in and private plugins and list their cases |
-| `npm run run -- <plugin> [cases...]` | Run all or filtered cases for a plugin (`--local`, `--direct`, `--keep-open`, `--origin <url>`) |
+| `npm run run -- <plugin> [cases...]` | Run all or filtered cases (`--local`, `--direct`, `--keep-open`, `--origin <url>`, `--manifest <path>`, `--expect-commit <sha>`, `--doc-source <ref>`, `--report-json <path>`, `--report-md <path>`) |
 | `npm run state:status` | Inspect active SQLite locks, heartbeats, and pending cleanup journals |
 | `npm run state:failures` | List recent failure forensic reports (`.state/failures/<runId>/report.json`) |
 | `npm run state:purge -- --marker <id>` | Remove a verified journal entry after manual reconciliation |

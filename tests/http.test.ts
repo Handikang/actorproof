@@ -102,4 +102,16 @@ test("http client supports post/json helpers and automatic EvidenceCollector tra
     client.json("/missing"),
     (err: unknown) => err instanceof DiagnosticError && err.code === "HTTP_404",
   );
+
+  // Network/abort failure should also be recorded in EvidenceCollector traces
+  const aborted = new AbortController();
+  aborted.abort(new Error("aborted-by-test"));
+  await assert.rejects(
+    client.get("/aborted-check?token=secret", { signal: aborted.signal }),
+  );
+  const traces = evidence.getTraces();
+  assert.equal(traces.length, 3);
+  assert.equal(traces[2].httpStatus, undefined);
+  assert.ok(!traces[2].path.includes("secret"));
+  assert.ok(traces[2].bizMsg);
 });

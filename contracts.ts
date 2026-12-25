@@ -66,6 +66,42 @@ export type Runner = {
     scenario: Scenario<R, A>,
   ): Promise<Result>;
 };
+export type ExternalCaseRef = Readonly<{
+  source: string;
+  caseId: string;
+  title?: string;
+  priority?: string;
+}>;
+export type StepRecord = Readonly<{
+  id: string;
+  name: string;
+  externalCaseIds?: readonly string[];
+  status: "passed" | "failed" | "skipped";
+  expected?: string;
+  actual?: string;
+  durationMs: number;
+  errorCode?: string;
+}>;
+export type DeployManifest = Readonly<{
+  version?: number;
+  branch?: string;
+  sourceMode?: string;
+  commitSha?: string;
+  backendDirty?: boolean;
+  jarAction?: string;
+  jarSha256?: string;
+  jarCommitSha?: string;
+  incrementalMigrationCount?: number;
+  latestMigration?: string | null;
+  features?: Readonly<Record<string, boolean>>;
+  entryOrigin?: string;
+  ui?: Readonly<{
+    pcOrigin?: string | null;
+    mobileOrigin?: string | null;
+    commitSha?: string;
+  }>;
+  deployedAt?: string;
+}>;
 export type PluginCaseSummary = Readonly<{
   id: string;
   name: string;
@@ -73,6 +109,7 @@ export type PluginCaseSummary = Readonly<{
   roles?: readonly string[];
   needsUi?: boolean;
   description: string;
+  externalRefs?: readonly ExternalCaseRef[];
 }>;
 export type PluginRunOptions = Readonly<{
   cases: readonly string[];
@@ -82,10 +119,54 @@ export type PluginRunOptions = Readonly<{
   origin?: string;
   uiOrigin?: string;
   apiPrefix?: string;
+  signal?: AbortSignal;
+  expectCommit?: string;
+  manifestPath?: string;
+  reportJsonPath?: string;
+  reportMdPath?: string;
+  docSource?: string;
+}>;
+export type BatchCaseReport = Readonly<{
+  id: string;
+  name: string;
+  description?: string;
+  mode?: Target["mode"];
+  roles?: readonly string[];
+  needsUi?: boolean;
+  externalRefs?: readonly ExternalCaseRef[];
+  passed: boolean;
+  durationMs: number;
+  result: Result;
+  evidencePath?: string;
+  steps?: readonly StepRecord[];
+  screenshots?: readonly string[];
+  uiIssueCount?: number;
+  traceCount?: number;
+}>;
+export type BatchRunReport = Readonly<{
+  batchId: string;
+  plugin: string;
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  ok: boolean;
+  docSource?: string;
+  expectCommit?: string;
+  manifest?: DeployManifest;
+  summary: Readonly<{
+    total: number;
+    passed: number;
+    failed: number;
+    blocked: number;
+    cleanupPending: number;
+    passRate: number | null;
+  }>;
+  cases: readonly BatchCaseReport[];
 }>;
 export type TestPlugin = {
   readonly name: string;
   readonly description: string;
   list(): readonly PluginCaseSummary[];
   run(options: PluginRunOptions): Promise<boolean>;
+  runDetailed?(options: PluginRunOptions): Promise<BatchRunReport>;
 };

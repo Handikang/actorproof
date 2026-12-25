@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import type {
   Adapter,
   Journal,
@@ -9,10 +10,11 @@ import type {
   Roles,
   Scenario,
   Scope,
+  StepRecord,
   Target,
   TestPlugin,
 } from "../contracts.ts";
-import { EvidenceCollector } from "./evidence.ts";
+import { EvidenceCollector, type TraceEntry } from "./evidence.ts";
 import { passed, runner, type ErrorHandler } from "./runner.ts";
 import { pool, State, type Account } from "./state.ts";
 
@@ -32,10 +34,18 @@ export type RunScenarioOptions<R extends Roles, A> = {
   signal?: AbortSignal;
   cleanupMs?: number;
   onError?: ErrorHandler;
+  captureScreenshots?: (
+    dir: string,
+    evidence: EvidenceCollector,
+  ) => Promise<string[]>;
 };
 
 export type RunScenarioResult = Result & {
   evidencePath?: string;
+  steps?: readonly StepRecord[];
+  traces?: readonly TraceEntry[];
+  screenshots?: readonly string[];
+  uiIssueCount?: number;
 };
 
 /**
@@ -71,6 +81,29 @@ export async function runScenario<R extends Roles, A>(
     target: opts.target,
   };
 
+  let screenshots: string[] = [];
+  const wrappedScenario: Scenario<R, A> = opts.captureScreenshots
+    ? {
+        ...opts.scenario,
+        async run(actors, signal) {
+          try {
+            await opts.scenario.run(actors, signal);
+          } catch (err) {
+            const shotDir = join(
+              opts.failuresDir ?? ".state/failures",
+              scope.runId,
+            );
+            try {
+              screenshots = await opts.captureScreenshots!(shotDir, evidence);
+            } catch {
+              // ignore screenshot collection failure
+            }
+            throw err;
+          }
+        },
+      }
+    : opts.scenario;
+
   try {
     const result = await runner(
       state,
@@ -80,7 +113,14 @@ export async function runScenario<R extends Roles, A>(
         evidence.recordError(stage, err);
         opts.onError?.(stage, err);
       },
-    ).execute(scope, pool(state, opts.accounts), opts.adapter, opts.scenario);
+    ).execute(scope, pool(state, opts.accounts), opts.adapter, wrappedScenario);
+
+    const steps = evidence.getSteps();
+    const traces = evidence.getTraces();
+    const uiIssueCount = Object.values(evidence.getUiIssues()).reduce(
+      (sum, list) => sum + list.length,
+      0,
+    );
 
     if (!passed(result) && shouldRecordFailure) {
       const evidencePath = await evidence.flush({
@@ -89,10 +129,23 @@ export async function runScenario<R extends Roles, A>(
         caseName: opts.caseName,
         result,
         baseDir: opts.failuresDir,
+        screenshots,
       });
-      return { ...result, evidencePath };
+      return {
+        ...result,
+        evidencePath,
+        ...(steps.length ? { steps } : {}),
+        ...(traces.length ? { traces } : {}),
+        ...(screenshots.length ? { screenshots } : {}),
+        ...(uiIssueCount ? { uiIssueCount } : {}),
+      };
     }
-    return result;
+    return {
+      ...result,
+      ...(steps.length ? { steps } : {}),
+      ...(traces.length ? { traces } : {}),
+      ...(uiIssueCount ? { uiIssueCount } : {}),
+    };
   } finally {
     state.close();
   }
@@ -138,6 +191,7 @@ export function definePlugin(def: DefinePluginInput): TestPlugin {
         roles: c.roles,
         needsUi: c.needsUi,
         description: c.description,
+        externalRefs: c.externalRefs,
       }));
     },
     async run(options: PluginRunOptions): Promise<boolean> {
@@ -151,6 +205,7 @@ export function definePlugin(def: DefinePluginInput): TestPlugin {
 
       let passedCount = 0;
       for (const item of selected) {
+        if (options.signal?.aborted) break;
         const started = Date.now();
         const out = await item.run(options);
         const durationMs = Math.max(0, Date.now() - started);

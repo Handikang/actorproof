@@ -12,7 +12,7 @@
     "list": "node core/cli.ts list",
     "run": "node core/cli.ts run",
     "test": "node --test tests/*.test.ts",
-    "test:unit": "node --test tests/core.test.ts tests/http.test.ts tests/auth.test.ts tests/plugin.test.ts tests/suite.test.ts tests/dashboard.test.ts tests/ai.test.ts",
+    "test:unit": "node --test tests/core.test.ts tests/http.test.ts tests/auth.test.ts tests/plugin.test.ts tests/suite.test.ts tests/dashboard.test.ts tests/ai.test.ts tests/reporter.test.ts",
     "test:browser": "node --test tests/browser.test.ts",
     "check": "tsc --noEmit",
     "demo": "node examples/demo.ts",

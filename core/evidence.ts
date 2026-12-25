@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Result } from "../contracts.ts";
+import type { Result, StepRecord } from "../contracts.ts";
 import type { UiIssue } from "../drivers/browser.ts";
 import { DiagnosticError } from "./runner.ts";
 
@@ -31,6 +31,7 @@ export type FailureReport = {
   result: Result;
   errors: FailureErrorEntry[];
   traces: TraceEntry[];
+  steps?: StepRecord[];
   uiIssues: Record<string, readonly UiIssue[]>;
   screenshots: string[];
 };
@@ -39,11 +40,25 @@ export type ScreenshotTarget = {
   screenshot(opts: { path: string; fullPage?: boolean }): Promise<unknown>;
 };
 
+export type StepMeta = {
+  id?: string;
+  externalCaseIds?: readonly string[];
+  expected?: string;
+};
+
 export function redactText(text: string, maxLen = 400): string {
   return text
     .replace(/\bBearer\s+[^\s"']+/gi, "Bearer [REDACTED]")
     .replace(
-      /(\b(?:token|password|secret|authorization|cookie|apiKey)\s*[=:]\s*)(?!Bearer\b)[^\s&,"']+/gi,
+      /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\b/g,
+      "[REDACTED_JWT]",
+    )
+    .replace(
+      /("?(?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|password|passwd|secret|authorization|cookie|api[_-]?key|x-api-key|session[_-]?id)"?\s*:\s*")([^"]*)(")/gi,
+      "$1[REDACTED]$3",
+    )
+    .replace(
+      /(\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|password|passwd|secret|authorization|cookie|api[_-]?key|session[_-]?id)\s*[=:]\s*)(?!Bearer\b)(?!["'])[^\s&,"']+/gi,
       "$1[REDACTED]",
     )
     .slice(0, maxLen);
@@ -54,7 +69,7 @@ export function sanitizePath(rawPath: string): string {
   if (!query) return pathname;
   const params = new URLSearchParams(query);
   for (const key of params.keys()) {
-    if (/(token|password|secret|auth|cookie|key)/i.test(key)) {
+    if (/(token|password|passwd|secret|auth|cookie|session|(?:^|[_-])key$|api[_-]?key)/i.test(key)) {
       params.set(key, "[REDACTED]");
     }
   }
@@ -66,7 +81,9 @@ export class EvidenceCollector {
   private readonly maxTraces: number;
   private readonly traces: TraceEntry[] = [];
   private readonly errors: FailureErrorEntry[] = [];
+  private readonly steps: StepRecord[] = [];
   private readonly uiIssues: Record<string, readonly UiIssue[]> = {};
+  private stepSeq = 0;
 
   constructor(maxTraces = 20) {
     this.maxTraces = maxTraces;
@@ -104,6 +121,81 @@ export class EvidenceCollector {
       name: "UnknownError",
       message: redactText(String(error)),
     });
+  }
+
+  recordStep(step: StepRecord): void {
+    this.steps.push({
+      ...step,
+      expected: step.expected ? redactText(step.expected, 200) : undefined,
+      actual: step.actual ? redactText(step.actual, 200) : undefined,
+    });
+  }
+
+  async step<T>(
+    name: string,
+    fn: () => Promise<T>,
+    meta?: StepMeta,
+  ): Promise<T> {
+    const id = meta?.id ?? `step-${++this.stepSeq}`;
+    const started = Date.now();
+    try {
+      const value = await fn();
+      this.recordStep({
+        id,
+        name,
+        externalCaseIds: meta?.externalCaseIds
+          ? [...meta.externalCaseIds]
+          : undefined,
+        status: "passed",
+        expected: meta?.expected,
+        actual:
+          typeof value === "string" ||
+          typeof value === "number" ||
+          typeof value === "boolean"
+            ? String(value)
+            : undefined,
+        durationMs: Math.max(0, Date.now() - started),
+      });
+      return value;
+    } catch (err) {
+      const errorCode =
+        err instanceof DiagnosticError
+          ? err.code
+          : err instanceof Error
+            ? err.name
+            : "ERROR";
+      const actual =
+        err instanceof Error ? redactText(err.message, 200) : redactText(String(err), 200);
+      this.recordStep({
+        id,
+        name,
+        externalCaseIds: meta?.externalCaseIds
+          ? [...meta.externalCaseIds]
+          : undefined,
+        status: "failed",
+        expected: meta?.expected,
+        actual,
+        durationMs: Math.max(0, Date.now() - started),
+        errorCode,
+      });
+      throw err;
+    }
+  }
+
+  getSteps(): readonly StepRecord[] {
+    return [...this.steps];
+  }
+
+  getTraces(): readonly TraceEntry[] {
+    return [...this.traces];
+  }
+
+  getErrors(): readonly FailureErrorEntry[] {
+    return [...this.errors];
+  }
+
+  getUiIssues(): Record<string, readonly UiIssue[]> {
+    return { ...this.uiIssues };
   }
 
   setUiIssues(role: string, issues: readonly UiIssue[]): void {
@@ -145,6 +237,7 @@ export class EvidenceCollector {
       result: meta.result,
       errors: [...this.errors],
       traces: [...this.traces],
+      ...(this.steps.length ? { steps: [...this.steps] } : {}),
       uiIssues: { ...this.uiIssues },
       screenshots: [...(meta.screenshots ?? [])],
     };

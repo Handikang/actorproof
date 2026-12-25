@@ -96,8 +96,14 @@ function parseRequestUrl(rawUrl: string | undefined): {
   const qIdx = target.indexOf("?");
   const rawPath = qIdx === -1 ? target : target.slice(0, qIdx);
   const rawQuery = qIdx === -1 ? "" : target.slice(qIdx + 1);
+  let pathname = rawPath;
+  try {
+    pathname = decodeURIComponent(rawPath);
+  } catch {
+    pathname = rawPath;
+  }
   return {
-    pathname: decodeURIComponent(rawPath),
+    pathname,
     searchParams: new URLSearchParams(rawQuery),
   };
 }

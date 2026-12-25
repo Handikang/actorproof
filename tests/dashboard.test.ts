@@ -67,8 +67,17 @@ test("Dashboard HTTP API serves overview, state unlock/purge, and failure forens
   // Seed SQLite lock and journal rows
   const state = new State(dbPath);
   state.db
-    .prepare("INSERT INTO locks VALUES(?,?,?,?,?)")
-    .run("user-a", "lease-1", '["p","e","o","run-lock-1",1,"w1"]', "active", Date.now());
+    .prepare(
+      "INSERT INTO locks(subject, lease, run, status, heartbeat, target) VALUES(?,?,?,?,?,?)",
+    )
+    .run(
+      "user-a",
+      "lease-1",
+      '["p","e","o","run-lock-1",1,"w1"]',
+      "active",
+      Date.now(),
+      '["p","e","o"]',
+    );
   state.db
     .prepare("INSERT INTO journal VALUES(?,?,?,?,?)")
     .run("marker-1", '["p","e","o","run-lock-1",1,"w1"]', "project", "user-a", "res-9");

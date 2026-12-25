@@ -95,13 +95,28 @@ export function http(
       ? AbortSignal.any([signal, init.signal])
       : signal;
     const started = Date.now();
-    const res = await fetch(url, {
-      method,
-      headers: mergedHeaders,
-      body,
-      signal: reqSignal,
-      redirect: "error",
-    });
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method,
+        headers: mergedHeaders,
+        body,
+        signal: reqSignal,
+        redirect: "error",
+      });
+    } catch (err) {
+      if (clientOptions?.evidence) {
+        clientOptions.evidence.recordTrace({
+          timestamp: new Date().toISOString(),
+          role: clientOptions.role ?? "actor",
+          method,
+          path: `${url.pathname}${url.search}`,
+          bizMsg: err instanceof Error ? err.message : String(err),
+          durationMs: Math.max(0, Date.now() - started),
+        });
+      }
+      throw err;
+    }
 
     if (clientOptions?.evidence) {
       clientOptions.evidence.recordTrace({

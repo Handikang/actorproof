@@ -120,7 +120,7 @@ export const plugin: TestPlugin = {
 | 命令 | 说明 |
 |---|---|
 | `npm run list` | 自动发现所有内置示范与私有插件，列出用例清单 |
-| `npm run run -- <plugin> [cases...]` | 运行指定插件的全部或筛选用例（支持 `--local`、`--direct`、`--keep-open`、`--origin <url>`） |
+| `npm run run -- <plugin> [cases...]` | 运行指定插件的全部或筛选用例（支持 `--local`、`--direct`、`--keep-open`、`--origin <url>`、`--manifest <path>`、`--expect-commit <sha>`、`--doc-source <ref>`、`--report-json <path>`、`--report-md <path>`） |
 | `npm run state:status` | 查看当前 SQLite 账号锁、心跳与未清理账本 |
 | `npm run state:failures` | 列出最近失败用例的脱敏取证报告路径与截图 |
 | `npm run state:purge -- --marker <id>` | 人工确认资源已删除后，清理对应账本记录 |

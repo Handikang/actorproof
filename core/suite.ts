@@ -1,5 +1,8 @@
 import type {
   Adapter,
+  BatchCaseReport,
+  BatchRunReport,
+  ExternalCaseRef,
   Need,
   PluginCaseSummary,
   PluginRunOptions,
@@ -7,12 +10,13 @@ import type {
   Target,
   TestPlugin,
 } from "../contracts.ts";
-import { EvidenceCollector } from "./evidence.ts";
+import { EvidenceCollector, type StepMeta } from "./evidence.ts";
 import {
   runScenario,
   selectPluginCases,
   type RunScenarioResult,
 } from "./kit.ts";
+import { buildBatchReport } from "./reporter.ts";
 import { passed } from "./runner.ts";
 import type { Account } from "./state.ts";
 
@@ -27,6 +31,7 @@ export type CaseContext = Readonly<{
   signal: AbortSignal;
   evidence: EvidenceCollector;
   options: PluginRunOptions;
+  step<T>(name: string, fn: () => Promise<T>, meta?: StepMeta): Promise<T>;
 }>;
 
 export type PartialAdapter<A> = Pick<Adapter<A>, "open" | "subject"> &
@@ -75,6 +80,10 @@ export type SuiteRuntime<A> = {
   recordFailure?: boolean;
   timeoutMs?: number;
   cleanupMs?: number;
+  captureScreenshots?: (
+    dir: string,
+    evidence: EvidenceCollector,
+  ) => Promise<string[]>;
 };
 
 export type DefineSuiteConfig<A> = {
@@ -97,6 +106,7 @@ export type SingleCaseMeta = {
   group?: string;
   needsUi?: boolean;
   timeoutMs?: number;
+  externalRefs?: readonly ExternalCaseRef[];
 };
 
 export type MultiCaseMeta<S extends RoleSpecs> = {
@@ -107,11 +117,17 @@ export type MultiCaseMeta<S extends RoleSpecs> = {
   roles: S;
   needsUi?: boolean;
   timeoutMs?: number;
+  externalRefs?: readonly ExternalCaseRef[];
 };
 
 export type SuiteCaseReport = {
   id: string;
   name: string;
+  description?: string;
+  mode?: Target["mode"];
+  roles?: readonly string[];
+  needsUi?: boolean;
+  externalRefs?: readonly ExternalCaseRef[];
   passed: boolean;
   durationMs: number;
   result: RunScenarioResult;
@@ -182,6 +198,7 @@ export function defineSuite<A>(config: DefineSuiteConfig<A>): TestSuite<A> {
         roles: [roleName],
         needsUi: Boolean(meta.needsUi),
         description: meta.description,
+        ...(meta.externalRefs?.length ? { externalRefs: meta.externalRefs } : {}),
       };
 
       registered.push({
@@ -199,21 +216,34 @@ export function defineSuite<A>(config: DefineSuiteConfig<A>): TestSuite<A> {
             failuresDir: runtime.failuresDir,
             recordFailure: runtime.recordFailure,
             evidence,
+            signal: options.signal,
             timeoutMs: meta.timeoutMs ?? runtime.timeoutMs,
             cleanupMs: runtime.cleanupMs,
+            captureScreenshots: runtime.captureScreenshots,
             scenario: {
               id: meta.id,
               mode,
               roles: { [roleName]: need },
               async run(actors, signal) {
                 const actor = (actors as Record<string, A>)[roleName];
-                await runFn(actor, { signal, evidence, options });
+                await runFn(actor, {
+                  signal,
+                  evidence,
+                  options,
+                  step: (name, fn, stepMeta) =>
+                    evidence.step(name, fn, stepMeta),
+                });
               },
             },
           });
           return {
             id: meta.id,
             name: meta.name,
+            description: meta.description,
+            mode,
+            roles: [roleName],
+            needsUi: Boolean(meta.needsUi),
+            externalRefs: meta.externalRefs,
             passed: passed(result),
             durationMs: Math.max(0, Date.now() - started),
             result,
@@ -229,13 +259,15 @@ export function defineSuite<A>(config: DefineSuiteConfig<A>): TestSuite<A> {
     ) {
       const mode = meta.mode ?? "write";
       const roles = normalizeRoles(meta.roles);
+      const roleNames = Object.keys(meta.roles);
       const summary: PluginCaseSummary = {
         id: meta.id,
         name: meta.name,
         mode,
-        roles: Object.keys(meta.roles),
+        roles: roleNames,
         needsUi: Boolean(meta.needsUi),
         description: meta.description,
+        ...(meta.externalRefs?.length ? { externalRefs: meta.externalRefs } : {}),
       };
 
       registered.push({
@@ -253,8 +285,10 @@ export function defineSuite<A>(config: DefineSuiteConfig<A>): TestSuite<A> {
             failuresDir: runtime.failuresDir,
             recordFailure: runtime.recordFailure,
             evidence,
+            signal: options.signal,
             timeoutMs: meta.timeoutMs ?? runtime.timeoutMs,
             cleanupMs: runtime.cleanupMs,
+            captureScreenshots: runtime.captureScreenshots,
             scenario: {
               id: meta.id,
               mode,
@@ -264,6 +298,8 @@ export function defineSuite<A>(config: DefineSuiteConfig<A>): TestSuite<A> {
                   signal,
                   evidence,
                   options,
+                  step: (name, fn, stepMeta) =>
+                    evidence.step(name, fn, stepMeta),
                 });
               },
             },
@@ -271,6 +307,11 @@ export function defineSuite<A>(config: DefineSuiteConfig<A>): TestSuite<A> {
           return {
             id: meta.id,
             name: meta.name,
+            description: meta.description,
+            mode,
+            roles: roleNames,
+            needsUi: Boolean(meta.needsUi),
+            externalRefs: meta.externalRefs,
             passed: passed(result),
             durationMs: Math.max(0, Date.now() - started),
             result,
@@ -293,6 +334,12 @@ export function defineSuite<A>(config: DefineSuiteConfig<A>): TestSuite<A> {
         origin: partialOptions.origin,
         uiOrigin: partialOptions.uiOrigin,
         apiPrefix: partialOptions.apiPrefix,
+        signal: partialOptions.signal,
+        expectCommit: partialOptions.expectCommit,
+        manifestPath: partialOptions.manifestPath,
+        reportJsonPath: partialOptions.reportJsonPath,
+        reportMdPath: partialOptions.reportMdPath,
+        docSource: partialOptions.docSource,
       };
       const selected = selectPluginCases(
         registered.map((r) => ({ id: r.summary.id, name: r.summary.name, entry: r })),
@@ -302,6 +349,7 @@ export function defineSuite<A>(config: DefineSuiteConfig<A>): TestSuite<A> {
       const batchStarted = Date.now();
       const results: SuiteCaseReport[] = [];
       for (const item of selected) {
+        if (options.signal?.aborted) break;
         const report = await item.entry.execute(options);
         results.push(report);
         hooks?.onCaseComplete?.(report);
@@ -319,39 +367,77 @@ export function defineSuite<A>(config: DefineSuiteConfig<A>): TestSuite<A> {
     },
 
     toPlugin(): TestPlugin {
+      const runBatchDetailed = async (
+        options: PluginRunOptions,
+      ): Promise<BatchRunReport> => {
+        const startedAt = Date.now();
+        const report = await suite.run(options, {
+          onCaseComplete(item) {
+            console.log(
+              JSON.stringify({
+                scenario: item.id,
+                name: item.name,
+                durationMs: item.durationMs,
+                ...(item.result.evidencePath
+                  ? { evidence: item.result.evidencePath }
+                  : {}),
+                outcome: item.result.outcome,
+                cleanup: item.result.cleanup,
+                runId: item.result.runId,
+                attempt: item.result.attempt,
+                ...(item.result.reason ? { reason: item.result.reason } : {}),
+              }),
+            );
+          },
+        });
+        if (report.total === 0) {
+          console.error(
+            `No matching ${config.name} cases for [${options.cases.join(", ")}]`,
+          );
+        } else {
+          console.log(`Summary: ${report.passed}/${report.total} passed`);
+        }
+        const cases: BatchCaseReport[] = report.results.map((item) => ({
+          id: item.id,
+          name: item.name,
+          description: item.description,
+          mode: item.mode,
+          roles: item.roles,
+          needsUi: item.needsUi,
+          externalRefs: item.externalRefs,
+          passed: item.passed,
+          durationMs: item.durationMs,
+          result: {
+            outcome: item.result.outcome,
+            cleanup: item.result.cleanup,
+            runId: item.result.runId,
+            attempt: item.result.attempt,
+            ...(item.result.reason ? { reason: item.result.reason } : {}),
+          },
+          evidencePath: item.result.evidencePath,
+          steps: item.result.steps,
+          screenshots: item.result.screenshots,
+          uiIssueCount: item.result.uiIssueCount,
+          traceCount: item.result.traces?.length,
+        }));
+        return buildBatchReport({
+          plugin: config.name,
+          startedAt,
+          cases,
+          docSource: options.docSource,
+          expectCommit: options.expectCommit,
+        });
+      };
+
       return {
         name: config.name,
         description: config.description,
         list: () => suite.list(),
         async run(options: PluginRunOptions): Promise<boolean> {
-          const report = await suite.run(options, {
-            onCaseComplete(item) {
-              console.log(
-                JSON.stringify({
-                  scenario: item.id,
-                  name: item.name,
-                  durationMs: item.durationMs,
-                  ...(item.result.evidencePath
-                    ? { evidence: item.result.evidencePath }
-                    : {}),
-                  outcome: item.result.outcome,
-                  cleanup: item.result.cleanup,
-                  runId: item.result.runId,
-                  attempt: item.result.attempt,
-                  ...(item.result.reason ? { reason: item.result.reason } : {}),
-                }),
-              );
-            },
-          });
-          if (report.total === 0) {
-            console.error(
-              `No matching ${config.name} cases for [${options.cases.join(", ")}]`,
-            );
-            return false;
-          }
-          console.log(`Summary: ${report.passed}/${report.total} passed`);
-          return report.ok;
+          const batch = await runBatchDetailed(options);
+          return batch.ok;
         },
+        runDetailed: runBatchDetailed,
       };
     },
   };

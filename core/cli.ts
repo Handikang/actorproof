@@ -1,16 +1,23 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
+import type { DeployManifest } from "../contracts.ts";
 import { loadConfig, resolveProfile } from "./config.ts";
 import { listFailures } from "./evidence.ts";
 import { discoverPlugins, findPlugin } from "./plugin.ts";
+import {
+  buildBatchReport,
+  loadDeployManifest,
+  verifyDeployManifest,
+  writeBatchReports,
+} from "./reporter.ts";
 import { State, inspectState, purgeJournal, unlockRun } from "./state.ts";
 
 const usage = `Usage:
   node core/cli.ts list [--json]
   node core/cli.ts init <plugin-name> [--force]
   node core/cli.ts profiles [--json]
-  node core/cli.ts run <plugin> [cases...] [--profile <name>] [--local] [--direct] [--keep-open] [--origin <url>] [--ui-origin <url>] [--api-prefix <prefix>]
+  node core/cli.ts run <plugin> [cases...] [--profile <name>] [--local] [--direct] [--keep-open] [--origin <url>] [--ui-origin <url>] [--api-prefix <prefix>] [--manifest <path>] [--expect-commit <sha>] [--doc-source <ref>] [--report-json <path>] [--report-md <path>]
   node core/cli.ts status [--db <path>] [--json]
   node core/cli.ts unlock --run <runId|runKey> [--force] [--db <path>]
   node core/cli.ts purge --marker <marker> [--db <path>]
@@ -83,9 +90,11 @@ const suite = defineSuite<AppActor>({
       capability: "read",
       description: "Single-actor read check",
     },
-    async (actor) => {
-      const res = await actor.client.get("/api/health");
-      assert.equal(res.status, 200);
+    async (actor, ctx) => {
+      await ctx.step("check health endpoint", async () => {
+        const res = await actor.client.get("/api/health");
+        assert.equal(res.status, 200);
+      });
     },
   )
   // 多账号协作测试：按角色声明能力，自动加锁与两阶段清理
@@ -100,10 +109,12 @@ const suite = defineSuite<AppActor>({
       },
       description: "Two-actor create & review workflow",
     },
-    async ({ author, reviewer }) => {
-      const id = await author.createItem("demo");
-      const detail = await reviewer.client.json<{ id: string }>(\`/api/items/\${id}\`);
-      assert.equal(detail.id, id);
+    async ({ author, reviewer }, ctx) => {
+      const id = await ctx.step("author creates item", () => author.createItem("demo"));
+      await ctx.step("reviewer reads item", async () => {
+        const detail = await reviewer.client.json<{ id: string }>(\`/api/items/\${id}\`);
+        assert.equal(detail.id, id);
+      });
     },
   );
 
@@ -156,6 +167,11 @@ if (
       origin: { type: "string" },
       "ui-origin": { type: "string" },
       "api-prefix": { type: "string" },
+      manifest: { type: "string" },
+      "expect-commit": { type: "string" },
+      "doc-source": { type: "string" },
+      "report-json": { type: "string" },
+      "report-md": { type: "string" },
     },
     allowPositionals: true,
     strict: true,
@@ -242,6 +258,15 @@ if (
       console.error("Missing <plugin> name. Run `npm run list` to inspect plugins.");
       process.exitCode = 2;
     } else {
+      const controller = new AbortController();
+      const onSignal = (sig: NodeJS.Signals) => {
+        if (!controller.signal.aborted) {
+          console.error(`\n[actorproof] Received ${sig}, aborting gracefully for cleanup...`);
+          controller.abort(new Error(`terminated by ${sig}`));
+        }
+      };
+      process.on("SIGINT", onSignal);
+      process.on("SIGTERM", onSignal);
       try {
         const plugins = await discoverPlugins();
         const target = findPlugin(plugins, pluginName);
@@ -251,22 +276,82 @@ if (
           );
           process.exitCode = 2;
         } else {
+          let manifest: DeployManifest | undefined;
+          if (values.manifest) {
+            manifest = loadDeployManifest(values.manifest);
+          }
+          verifyDeployManifest(manifest, values["expect-commit"]);
+
           const config = loadConfig();
           const { profile } = resolveProfile(config, values.profile);
-          const ok = await target.run({
+          const runOptions = {
             cases,
             local: values.local || values.headless || Boolean(profile.local),
             direct: values.direct || Boolean(profile.direct),
             keepOpen: values["keep-open"] || Boolean(profile.keepOpen),
             origin: values.origin ?? profile.origin,
-            uiOrigin: values["ui-origin"] ?? profile.uiOrigin,
+            uiOrigin: values["ui-origin"] ?? profile.uiOrigin ?? manifest?.ui?.pcOrigin ?? undefined,
             apiPrefix: values["api-prefix"] ?? profile.apiPrefix,
-          });
+            signal: controller.signal,
+            expectCommit: values["expect-commit"],
+            manifestPath: values.manifest,
+            reportJsonPath: values["report-json"],
+            reportMdPath: values["report-md"],
+            docSource: values["doc-source"],
+          };
+
+          const wantReport = Boolean(values["report-json"] || values["report-md"]);
+          let ok: boolean;
+          if (wantReport && target.runDetailed) {
+            const detailed = await target.runDetailed(runOptions);
+            const enriched = {
+              ...detailed,
+              ...(manifest && !detailed.manifest ? { manifest } : {}),
+              ...(values["doc-source"] && !detailed.docSource
+                ? { docSource: values["doc-source"] }
+                : {}),
+              ...(values["expect-commit"] && !detailed.expectCommit
+                ? { expectCommit: values["expect-commit"] }
+                : {}),
+            };
+            const written = writeBatchReports(enriched, {
+              jsonPath: values["report-json"],
+              mdPath: values["report-md"],
+            });
+            if (written.jsonPath) console.log(`Report JSON: ${written.jsonPath}`);
+            if (written.mdPath) console.log(`Report MD:   ${written.mdPath}`);
+            ok = enriched.ok;
+          } else {
+            const startedAt = Date.now();
+            ok = await target.run(runOptions);
+            if (wantReport) {
+              const fallback = buildBatchReport({
+                plugin: target.name,
+                startedAt,
+                cases: [],
+                docSource: values["doc-source"],
+                expectCommit: values["expect-commit"],
+                manifest,
+              });
+              const written = writeBatchReports(
+                { ...fallback, ok },
+                {
+                  jsonPath: values["report-json"],
+                  mdPath: values["report-md"],
+                },
+              );
+              if (written.jsonPath) console.log(`Report JSON: ${written.jsonPath}`);
+              if (written.mdPath) console.log(`Report MD:   ${written.mdPath}`);
+            }
+          }
           if (!ok) process.exitCode = 1;
         }
       } catch (err) {
         console.error(err instanceof Error ? err.message : String(err));
         process.exitCode = 2;
+      } finally {
+        process.off("SIGINT", onSignal);
+        process.off("SIGTERM", onSignal);
       }
     }
   } else if (command === "failures") {
@@ -312,10 +397,11 @@ if (
           if (enrichedLocks.length) {
             console.log(
               formatTable(
-                ["STATUS", "SUBJECT", "IDLE_MS", "LEASE", "RUN"],
+                ["STATUS", "SUBJECT", "TARGET", "IDLE_MS", "LEASE", "RUN"],
                 enrichedLocks.map((l) => [
                   l.status,
                   l.subject,
+                  l.target ?? "-",
                   String(l.idleMs),
                   l.lease,
                   l.run,

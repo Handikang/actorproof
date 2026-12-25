@@ -530,3 +530,76 @@ test("trackResource, runScenario auto-evidence, definePlugin, and profile config
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("pool isolates locks across different target scopes and migrates legacy 5-column locks table", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "matp-lock-iso-"));
+  const dbPath = join(dir, "runs.db");
+  try {
+    // 1. Seed a legacy 5-column locks table (without target column)
+    const { DatabaseSync } = await import("node:sqlite");
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(
+      "CREATE TABLE locks(subject TEXT PRIMARY KEY, lease TEXT UNIQUE, run TEXT, status TEXT, heartbeat INTEGER)",
+    );
+    raw
+      .prepare("INSERT INTO locks VALUES(?,?,?,?,?)")
+      .run("s1", "legacy-lease", '["legacy","local","http://127.0.0.1:3000","r-old",1,"w1"]', "active", Date.now());
+    raw.close();
+
+    // 2. Open with State() -> smooth migration preserves row with derived target
+    const state = new State(dbPath);
+    try {
+      const before = inspectState(state);
+      assert.equal(before.locks.length, 1);
+      assert.equal(before.locks[0].target, '["legacy","local","http://127.0.0.1:3000"]');
+
+      // 3. Different target with the exact same subject s1 can acquire without blocking
+      const p = pool(state, accounts);
+      const sA = scope();
+      const sB = {
+        ...scope(),
+        target: { ...scope().target, environment: "staging" },
+      };
+      const leasesA = await p.acquire(sA, approval.roles);
+      const leasesB = await p.acquire(sB, approval.roles);
+      assert.equal(leasesA.author.expectedSubject, leasesB.author.expectedSubject);
+      assert.equal(inspectState(state).locks.length, 5);
+
+      await p.release(sA, Object.values(leasesA), "available");
+      await p.release(sB, Object.values(leasesB), "available");
+      assert.equal(inspectState(state).locks.length, 1);
+    } finally {
+      state.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runScenario invokes captureScreenshots on failure and records paths in report.json", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "matp-shot-"));
+  try {
+    const { adapter } = example();
+    const res = await runScenario({
+      target: scope().target,
+      accounts,
+      adapter,
+      dbPath: ":memory:",
+      failuresDir: dir,
+      captureScreenshots: async (shotDir) => [join(shotDir, "ui-author.png")],
+      scenario: {
+        ...approval,
+        async run() {
+          throw new DiagnosticError("UI_FAIL", "button missing");
+        },
+      },
+    });
+    assert.equal(res.outcome, "failed");
+    assert.ok(res.evidencePath);
+    const parsed = JSON.parse(readFileSync(res.evidencePath!, "utf8"));
+    assert.equal(parsed.screenshots.length, 1);
+    assert.ok(parsed.screenshots[0].endsWith("ui-author.png"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
