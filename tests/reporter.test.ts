@@ -474,3 +474,225 @@ test("verifyDeployManifest v2 blocks deploying/failed status, migration drift, a
       e instanceof DiagnosticError && e.code === "DEPLOY_STALE_UI_PC",
   );
 });
+
+test("Review2 Issue 3: multi-doc and multi-sheet same caseId stay separate, same-doc multi-step yields PARTIAL, and cross-doc bare caseId reports ambiguity", () => {
+  // 1) Two docs (A & B) both have Row-1 and both pass -> 2 rows, 2 passed, independent sources
+  const bothPassReport = buildBatchReport({
+    plugin: "demo",
+    startedAt: Date.now() - 100,
+    cases: [
+      {
+        id: "AUTO-A",
+        name: "doc-a-row1",
+        mode: "read",
+        externalRefs: [{ source: "doc:A", caseId: "Row-1", title: "A 的用例", priority: "P0" }],
+        passed: true,
+        durationMs: 10,
+        result: { outcome: "passed", cleanup: "clean", runId: "r-a", attempt: 1 },
+        steps: [
+          { id: "s1", name: "check A", externalCaseIds: ["Row-1"], status: "passed", durationMs: 5 },
+        ],
+      },
+      {
+        id: "AUTO-B",
+        name: "doc-b-row1",
+        mode: "read",
+        externalRefs: [{ source: "doc:B", caseId: "Row-1", title: "B 的用例", priority: "P1" }],
+        passed: true,
+        durationMs: 12,
+        result: { outcome: "passed", cleanup: "clean", runId: "r-b", attempt: 1 },
+        steps: [
+          { id: "s1", name: "check B", externalCaseIds: ["Row-1"], status: "passed", durationMs: 6 },
+        ],
+      },
+    ],
+  });
+  assert.equal(bothPassReport.ok, true);
+  assert.equal(bothPassReport.coverage?.total, 2);
+  assert.equal(bothPassReport.coverage?.passed, 2);
+  assert.deepEqual(
+    bothPassReport.coverage?.rows.map((r) => [r.source, r.caseId, r.autoCaseIds]),
+    [
+      ["doc:A", "Row-1", ["AUTO-A"]],
+      ["doc:B", "Row-1", ["AUTO-B"]],
+    ],
+  );
+  const multiMd = renderBatchReportMarkdown(bothPassReport);
+  assert.ok(multiMd.includes("| 文档来源 | 文档用例号 |"));
+  assert.ok(multiMd.includes("`doc:A`"));
+  assert.ok(multiMd.includes("`doc:B`"));
+
+  // 2) Doc A passes, Doc B fails -> independent statuses & independent evidence
+  const mixedCov = computeExternalCoverage([
+    {
+      id: "AUTO-A",
+      name: "doc-a-pass",
+      mode: "read",
+      externalRefs: [{ source: "doc:A", caseId: "Row-1", title: "A 通过", priority: "P0" }],
+      passed: true,
+      durationMs: 10,
+      result: { outcome: "passed", cleanup: "clean", runId: "r-a2", attempt: 1 },
+      steps: [{ id: "s1", name: "A", externalCaseIds: ["Row-1"], status: "passed", durationMs: 5 }],
+    },
+    {
+      id: "AUTO-B",
+      name: "doc-b-fail",
+      mode: "read",
+      externalRefs: [{ source: "doc:B", caseId: "Row-1", title: "B 失败", priority: "P0" }],
+      passed: false,
+      durationMs: 15,
+      evidencePath: "/tmp/fail-b/report.json",
+      result: { outcome: "failed", cleanup: "clean", runId: "r-b2", attempt: 1, reason: "scenario:ERR" },
+      steps: [{ id: "s1", name: "B", externalCaseIds: ["Row-1"], status: "failed", durationMs: 8 }],
+    },
+  ])!;
+  assert.equal(mixedCov.total, 2);
+  assert.equal(mixedCov.passed, 1);
+  assert.equal(mixedCov.failed, 1);
+  const rowA = mixedCov.rows.find((r) => r.source === "doc:A")!;
+  const rowB = mixedCov.rows.find((r) => r.source === "doc:B")!;
+  assert.equal(rowA.status, "PASSED");
+  assert.equal(rowA.evidence, undefined);
+  assert.equal(rowB.status, "FAILED");
+  assert.equal(rowB.evidence, "/tmp/fail-b/report.json");
+
+  // 3) Same workbook with different sheets stays separate
+  const sheetCov = computeExternalCoverage([
+    {
+      id: "AUTO-S1",
+      name: "sheet1",
+      mode: "read",
+      externalRefs: [{ source: "workbook:W1", sheet: "PC", caseId: "Row-1", priority: "P0" }],
+      passed: true,
+      durationMs: 10,
+      result: { outcome: "passed", cleanup: "clean", runId: "r-s1", attempt: 1 },
+    },
+    {
+      id: "AUTO-S2",
+      name: "sheet2",
+      mode: "read",
+      externalRefs: [{ source: "workbook:W1", sheet: "Mobile", caseId: "Row-1", priority: "P0" }],
+      passed: true,
+      durationMs: 10,
+      result: { outcome: "passed", cleanup: "clean", runId: "r-s2", attempt: 1 },
+    },
+  ])!;
+  assert.equal(sheetCov.total, 2);
+  assert.deepEqual(
+    sheetCov.rows.map((r) => r.source),
+    ["workbook:W1#PC", "workbook:W1#Mobile"],
+  );
+
+  // 4) Same doc Row-1 with two planned steps, only one executed -> PARTIAL
+  const ev = new EvidenceCollector();
+  ev.planSteps([
+    { id: "st-1", name: "step one", externalCaseIds: ["Row-1"] },
+    { id: "st-2", name: "step two", externalCaseIds: ["Row-1"] },
+  ]);
+  ev.recordStep({
+    id: "st-1",
+    name: "step one",
+    externalCaseIds: ["Row-1"],
+    status: "passed",
+    durationMs: 5,
+  });
+  ev.finalizeUnrunSteps("not_run", "未执行第二步");
+  const partialReport = buildBatchReport({
+    plugin: "demo",
+    startedAt: Date.now() - 20,
+    cases: [
+      {
+        id: "AUTO-PARTIAL",
+        name: "partial-case",
+        mode: "read",
+        externalRefs: [{ source: "doc:A", caseId: "Row-1", title: "双步骤用例", priority: "P0" }],
+        passed: true,
+        durationMs: 10,
+        result: { outcome: "passed", cleanup: "clean", runId: "r-p1", attempt: 1 },
+        steps: ev.getSteps(),
+      },
+    ],
+  });
+  assert.equal(partialReport.coverage?.total, 1);
+  assert.equal(partialReport.coverage?.partial, 1);
+  assert.equal(partialReport.coverage?.rows[0].status, "PARTIAL");
+  assert.equal(partialReport.ok, false);
+  // Single-source report keeps concise header without redundant source column
+  const singleMd = renderBatchReportMarkdown(partialReport);
+  assert.ok(!singleMd.includes("| 文档来源 | 文档用例号 |"));
+
+  // 5) Single scenario spanning two docs with structured step refs succeeds cleanly
+  const structuredReport = buildBatchReport({
+    plugin: "demo",
+    startedAt: Date.now() - 20,
+    cases: [
+      {
+        id: "AUTO-CROSS-OK",
+        name: "cross-doc-structured",
+        mode: "read",
+        externalRefs: [
+          { source: "doc:A", caseId: "Row-1", title: "A1", priority: "P0" },
+          { source: "doc:B", caseId: "Row-1", title: "B1", priority: "P0" },
+        ],
+        passed: true,
+        durationMs: 10,
+        result: { outcome: "passed", cleanup: "clean", runId: "r-x1", attempt: 1 },
+        steps: [
+          {
+            id: "s1",
+            name: "verify A1",
+            externalRefs: [{ source: "doc:A", caseId: "Row-1" }],
+            status: "passed",
+            durationMs: 4,
+          },
+          {
+            id: "s2",
+            name: "verify B1",
+            externalRefs: [{ source: "doc:B", caseId: "Row-1" }],
+            status: "passed",
+            durationMs: 4,
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(structuredReport.ok, true);
+  assert.equal(structuredReport.coverage?.total, 2);
+  assert.equal(structuredReport.coverage?.passed, 2);
+  assert.equal(structuredReport.coverage?.ambiguities, undefined);
+
+  // 6) Single scenario spanning two docs with bare externalCaseIds=["Row-1"] -> reports ambiguity, NEVER credits both as PASSED
+  const ambiguousReport = buildBatchReport({
+    plugin: "demo",
+    startedAt: Date.now() - 20,
+    cases: [
+      {
+        id: "AUTO-CROSS-AMB",
+        name: "cross-doc-ambiguous",
+        mode: "read",
+        externalRefs: [
+          { source: "doc:A", caseId: "Row-1", title: "A1", priority: "P0" },
+          { source: "doc:B", caseId: "Row-1", title: "B1", priority: "P0" },
+        ],
+        passed: true,
+        durationMs: 10,
+        result: { outcome: "passed", cleanup: "clean", runId: "r-x2", attempt: 1 },
+        steps: [
+          {
+            id: "s1",
+            name: "ambiguous assert",
+            externalCaseIds: ["Row-1"],
+            status: "passed",
+            durationMs: 4,
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(ambiguousReport.ok, false);
+  assert.equal(ambiguousReport.coverage?.passed, 0);
+  assert.equal(ambiguousReport.coverage?.blocked, 2);
+  assert.ok((ambiguousReport.coverage?.ambiguities?.length ?? 0) >= 1);
+  const ambMd = renderBatchReportMarkdown(ambiguousReport);
+  assert.ok(ambMd.includes("映射歧义"));
+});

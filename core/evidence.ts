@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Result, StepRecord } from "../contracts.ts";
+import type { Result, StepExternalRef, StepRecord } from "../contracts.ts";
 import type { UiIssue } from "../drivers/browser.ts";
 import { DiagnosticError } from "./runner.ts";
 
@@ -44,6 +44,7 @@ export type ScreenshotTarget = {
 export type StepMeta = {
   id?: string;
   externalCaseIds?: readonly string[];
+  externalRefs?: readonly StepExternalRef[];
   expected?: string;
 };
 
@@ -51,6 +52,7 @@ export type PlannedStepSpec = {
   id?: string;
   name: string;
   externalCaseIds?: readonly string[];
+  externalRefs?: readonly StepExternalRef[];
   expected?: string;
 };
 
@@ -104,6 +106,9 @@ export class EvidenceCollector {
       this.plannedSteps.push({
         ...s,
         externalCaseIds: s.externalCaseIds ? [...s.externalCaseIds] : undefined,
+        externalRefs: s.externalRefs
+          ? s.externalRefs.map((r) => ({ ...r }))
+          : undefined,
       });
     }
   }
@@ -126,6 +131,9 @@ export class EvidenceCollector {
         id,
         name: spec.name,
         externalCaseIds: spec.externalCaseIds,
+        ...(spec.externalRefs?.length
+          ? { externalRefs: spec.externalRefs.map((r) => ({ ...r })) }
+          : {}),
         status,
         expected: spec.expected,
         actual: reason,
@@ -202,6 +210,9 @@ export class EvidenceCollector {
         externalCaseIds: meta?.externalCaseIds
           ? [...meta.externalCaseIds]
           : undefined,
+        ...(meta?.externalRefs?.length
+          ? { externalRefs: meta.externalRefs.map((r) => ({ ...r })) }
+          : {}),
         status: "passed",
         expected: meta?.expected,
         actual:
@@ -228,6 +239,9 @@ export class EvidenceCollector {
         externalCaseIds: meta?.externalCaseIds
           ? [...meta.externalCaseIds]
           : undefined,
+        ...(meta?.externalRefs?.length
+          ? { externalRefs: meta.externalRefs.map((r) => ({ ...r })) }
+          : {}),
         status: "failed",
         expected: meta?.expected,
         actual,

@@ -18,6 +18,27 @@ export type LockRow = {
   heartbeat: number;
   target?: string;
 };
+export type RecoveryClaimRow = {
+  run: string;
+  claimId: string;
+  owner: string;
+  claimedAt: number;
+  leaseUntil: number;
+};
+export type RecoveryClaimOptions = {
+  owner?: string;
+  leaseMs?: number;
+  staleHeartbeatMs?: number;
+  maxClockSkewMs?: number;
+  now?: number;
+};
+export type RecoveryClaimResult =
+  | { ok: true; claimId: string; leaseUntil: number }
+  | { ok: false; reason: string };
+
+export const DEFAULT_STALE_HEARTBEAT_MS = 20_000;
+export const DEFAULT_RECOVERY_CLAIM_LEASE_MS = 30_000;
+export const DEFAULT_MAX_CLOCK_SKEW_MS = 5_000;
 export type JournalRow = {
   marker: string;
   run: string;
@@ -115,11 +136,18 @@ export class State {
         meta TEXT,
         created_at INTEGER
       );
+      CREATE TABLE IF NOT EXISTS recovery_claims(
+        run TEXT PRIMARY KEY,
+        claim_id TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        claimed_at INTEGER NOT NULL,
+        lease_until INTEGER NOT NULL
+      );
     `);
     this.migrateLocksTableIfNeeded();
     this.db
       .prepare(
-        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '2')",
+        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '3')",
       )
       .run();
   }
@@ -248,11 +276,42 @@ export function pool(state: State, accounts: Account[]): Pool {
       const target = targetKey(s);
       db.exec("BEGIN IMMEDIATE");
       try {
-        const stmt = db.prepare(
-          "UPDATE locks SET heartbeat=? WHERE lease=? AND run=? AND target=? AND status='active'",
-        );
         const now = Date.now();
         const run = key(s);
+        const claimed = db
+          .prepare(
+            "SELECT claim_id FROM recovery_claims WHERE run=? AND lease_until > ?",
+          )
+          .get(run, now) as { claim_id?: string } | undefined;
+        if (claimed?.claim_id) throw Error("lease lost");
+        const stmt = db.prepare(
+          "UPDATE locks SET heartbeat=? WHERE lease=? AND run=? AND target=? AND status IN ('active', 'cleaning')",
+        );
+        for (const l of leases) {
+          if (!stmt.run(now, l.leaseId, run, target).changes)
+            throw Error("lease lost");
+        }
+        db.exec("COMMIT");
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      }
+    },
+    async beginCleanup(s, leases) {
+      const target = targetKey(s);
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const now = Date.now();
+        const run = key(s);
+        const claimed = db
+          .prepare(
+            "SELECT claim_id FROM recovery_claims WHERE run=? AND lease_until > ?",
+          )
+          .get(run, now) as { claim_id?: string } | undefined;
+        if (claimed?.claim_id) throw Error("lease lost");
+        const stmt = db.prepare(
+          "UPDATE locks SET status='cleaning', heartbeat=? WHERE lease=? AND run=? AND target=? AND status IN ('active', 'cleaning')",
+        );
         for (const l of leases) {
           if (!stmt.run(now, l.leaseId, run, target).changes)
             throw Error("lease lost");
@@ -267,14 +326,22 @@ export function pool(state: State, accounts: Account[]): Pool {
       const target = targetKey(s);
       db.exec("BEGIN IMMEDIATE");
       try {
+        const now = Date.now();
+        const run = key(s);
+        const claimed = db
+          .prepare(
+            "SELECT claim_id FROM recovery_claims WHERE run=? AND lease_until > ?",
+          )
+          .get(run, now) as { claim_id?: string } | undefined;
+        if (claimed?.claim_id) throw Error("release lost");
         const sql =
           mode === "available"
             ? "DELETE FROM locks"
             : "UPDATE locks SET status='quarantine'";
         const stmt = db.prepare(
-          sql + " WHERE lease=? AND run=? AND target=? AND status='active'",
+          sql +
+            " WHERE lease=? AND run=? AND target=? AND status IN ('active', 'cleaning')",
         );
-        const run = key(s);
         for (const l of leases) {
           if (!stmt.run(l.leaseId, run, target).changes)
             throw Error("release lost");
@@ -341,12 +408,273 @@ export function inspectState(state: State): {
   };
 }
 
+export function inspectRecoveryClaims(state: State): RecoveryClaimRow[] {
+  const rows = state.db
+    .prepare(
+      "SELECT run, claim_id, owner, claimed_at, lease_until FROM recovery_claims",
+    )
+    .all() as Array<{
+    run: string;
+    claim_id: string;
+    owner: string;
+    claimed_at: number;
+    lease_until: number;
+  }>;
+  return rows.map((r) => ({
+    run: String(r.run),
+    claimId: String(r.claim_id),
+    owner: String(r.owner),
+    claimedAt: Number(r.claimed_at),
+    leaseUntil: Number(r.lease_until),
+  }));
+}
+
+function checkLockLivenessForTakeover(
+  locks: readonly { status: unknown; heartbeat: unknown }[],
+  now: number,
+  staleHeartbeatMs: number,
+  maxClockSkewMs: number,
+): string | null {
+  for (const lock of locks) {
+    const status = typeof lock.status === "string" ? lock.status : "";
+    if (status === "quarantine") continue;
+    if (status !== "active" && status !== "cleaning") {
+      return `UNKNOWN_LOCK_STATUS:${status || "empty"}`;
+    }
+    const hb = Number(lock.heartbeat);
+    if (
+      !Number.isFinite(hb) ||
+      hb <= 0 ||
+      hb > now + maxClockSkewMs
+    ) {
+      return `ABNORMAL_LOCK_HEARTBEAT:${String(lock.heartbeat ?? "")}`;
+    }
+    if (now - hb < staleHeartbeatMs) {
+      return status === "cleaning"
+        ? "RUN_CLEANING_IN_PROGRESS"
+        : "RUN_STILL_ACTIVE";
+    }
+  }
+  return null;
+}
+
+/**
+ * Atomically claims exclusive recovery ownership for a single persisted run.
+ * Performs liveness/heartbeat checks and conditional claim insertion/takeover
+ * within one short SQLite IMMEDIATE transaction (no network I/O inside).
+ */
+export function claimRunForRecovery(
+  state: State,
+  run: string,
+  options: RecoveryClaimOptions = {},
+): RecoveryClaimResult {
+  const db = state.db;
+  const now = options.now ?? Date.now();
+  const leaseMs = Math.max(1, options.leaseMs ?? DEFAULT_RECOVERY_CLAIM_LEASE_MS);
+  const staleHeartbeatMs = Math.max(
+    0,
+    options.staleHeartbeatMs ?? DEFAULT_STALE_HEARTBEAT_MS,
+  );
+  const maxClockSkewMs = Math.max(
+    0,
+    options.maxClockSkewMs ?? DEFAULT_MAX_CLOCK_SKEW_MS,
+  );
+  const owner = options.owner?.trim() || `pid:${process.pid}`;
+  const claimId = randomUUID();
+  const leaseUntil = now + leaseMs;
+
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const locks = db
+      .prepare("SELECT status, heartbeat FROM locks WHERE run=?")
+      .all(run) as Array<{ status: unknown; heartbeat: unknown }>;
+    const livenessBlock = checkLockLivenessForTakeover(
+      locks,
+      now,
+      staleHeartbeatMs,
+      maxClockSkewMs,
+    );
+    if (livenessBlock) {
+      db.exec("COMMIT");
+      return { ok: false, reason: livenessBlock };
+    }
+
+    const existing = db
+      .prepare("SELECT claim_id, owner, lease_until FROM recovery_claims WHERE run=?")
+      .get(run) as
+      | { claim_id: string; owner: string; lease_until: number }
+      | undefined;
+
+    if (existing) {
+      const existingUntil = Number(existing.lease_until);
+      if (Number.isFinite(existingUntil) && existingUntil > now) {
+        db.exec("COMMIT");
+        return {
+          ok: false,
+          reason: `RECOVERY_ALREADY_CLAIMED:${existing.owner}`,
+        };
+      }
+      const updated = db
+        .prepare(
+          "UPDATE recovery_claims SET claim_id=?, owner=?, claimed_at=?, lease_until=? WHERE run=? AND lease_until <= ?",
+        )
+        .run(claimId, owner, now, leaseUntil, run, now);
+      if (!updated.changes) {
+        db.exec("COMMIT");
+        return { ok: false, reason: "RECOVERY_CLAIM_CONTENTION" };
+      }
+    } else {
+      db.prepare(
+        "INSERT INTO recovery_claims(run, claim_id, owner, claimed_at, lease_until) VALUES(?,?,?,?,?)",
+      ).run(run, claimId, owner, now, leaseUntil);
+    }
+
+    // Freeze any stale active/cleaning locks for this run into quarantine so a revived original
+    // process can no longer renew/release them under the shared state rules.
+    db.prepare(
+      "UPDATE locks SET status='quarantine' WHERE run=? AND status IN ('active', 'cleaning')",
+    ).run(run);
+
+    db.exec("COMMIT");
+    return { ok: true, claimId, leaseUntil };
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
+}
+
+export function renewRecoveryClaim(
+  state: State,
+  run: string,
+  claimId: string,
+  leaseMs = DEFAULT_RECOVERY_CLAIM_LEASE_MS,
+  now = Date.now(),
+): { ok: true; leaseUntil: number } | { ok: false } {
+  const db = state.db;
+  const leaseUntil = now + Math.max(1, leaseMs);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const res = db
+      .prepare(
+        "UPDATE recovery_claims SET lease_until=? WHERE run=? AND claim_id=? AND lease_until > ?",
+      )
+      .run(leaseUntil, run, claimId, now);
+    db.exec("COMMIT");
+    return res.changes ? { ok: true, leaseUntil } : { ok: false };
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
+}
+
+export function isRecoveryClaimActive(
+  state: State,
+  run: string,
+  claimId: string,
+  now = Date.now(),
+): boolean {
+  const row = state.db
+    .prepare(
+      "SELECT 1 AS ok FROM recovery_claims WHERE run=? AND claim_id=? AND lease_until > ?",
+    )
+    .get(run, claimId, now) as { ok?: number } | undefined;
+  return Boolean(row?.ok);
+}
+
+export function purgeJournalIfClaimed(
+  state: State,
+  run: string,
+  claimId: string,
+  marker: string,
+  now = Date.now(),
+): { ok: true; deleted: number } | { ok: false; reason: string } {
+  const db = state.db;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const valid = db
+      .prepare(
+        "SELECT 1 AS ok FROM recovery_claims WHERE run=? AND claim_id=? AND lease_until > ?",
+      )
+      .get(run, claimId, now) as { ok?: number } | undefined;
+    if (!valid?.ok) {
+      db.exec("COMMIT");
+      return { ok: false, reason: "RECOVERY_CLAIM_LOST" };
+    }
+    const res = db
+      .prepare("DELETE FROM journal WHERE marker=? AND run=?")
+      .run(marker, run);
+    if (res.changes) {
+      db.prepare("DELETE FROM journal_meta WHERE marker=?").run(marker);
+    }
+    db.exec("COMMIT");
+    return { ok: true, deleted: Number(res.changes) };
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
+}
+
+export function unlockRunIfClaimed(
+  state: State,
+  run: string,
+  claimId: string,
+  now = Date.now(),
+): { ok: true; released: number } | { ok: false; reason: string } {
+  const db = state.db;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const valid = db
+      .prepare(
+        "SELECT 1 AS ok FROM recovery_claims WHERE run=? AND claim_id=? AND lease_until > ?",
+      )
+      .get(run, claimId, now) as { ok?: number } | undefined;
+    if (!valid?.ok) {
+      db.exec("COMMIT");
+      return { ok: false, reason: "RECOVERY_CLAIM_LOST" };
+    }
+    const remaining = db
+      .prepare("SELECT COUNT(*) AS cnt FROM journal WHERE run=?")
+      .get(run) as { cnt: number };
+    if (Number(remaining?.cnt ?? 1) > 0) {
+      db.exec("COMMIT");
+      return { ok: false, reason: "UNRESOLVED_JOURNAL_EXISTS" };
+    }
+    const res = db.prepare("DELETE FROM locks WHERE run=?").run(run);
+    db.exec("COMMIT");
+    return { ok: true, released: Number(res.changes) };
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
+}
+
+export function releaseRecoveryClaim(
+  state: State,
+  run: string,
+  claimId: string,
+): { released: number } {
+  const res = state.db
+    .prepare("DELETE FROM recovery_claims WHERE run=? AND claim_id=?")
+    .run(run, claimId);
+  return { released: Number(res.changes) };
+}
+
 export function unlockRun(
   state: State,
   runMatch: string,
   force = false,
+  options?: { staleHeartbeatMs?: number; maxClockSkewMs?: number; now?: number },
 ): { released: number } {
   const db = state.db;
+  const now = options?.now ?? Date.now();
+  const staleHeartbeatMs = Math.max(
+    0,
+    options?.staleHeartbeatMs ?? DEFAULT_STALE_HEARTBEAT_MS,
+  );
+  const maxClockSkewMs = Math.max(
+    0,
+    options?.maxClockSkewMs ?? DEFAULT_MAX_CLOCK_SKEW_MS,
+  );
   db.exec("BEGIN IMMEDIATE");
   try {
     const journals = db
@@ -356,11 +684,50 @@ export function unlockRun(
       throw Error("unresolved journal exists; reconcile or pass force");
     }
     const locks = db
-      .prepare("SELECT target, subject, run FROM locks")
-      .all() as Array<{ target: string; subject: string; run: string }>;
+      .prepare("SELECT target, subject, run, status, heartbeat FROM locks")
+      .all() as Array<{
+      target: string;
+      subject: string;
+      run: string;
+      status: string;
+      heartbeat: number;
+    }>;
     const targets = locks.filter((r) => matchRun(r.run, runMatch));
+    if (!force && targets.length) {
+      const livenessBlock = checkLockLivenessForTakeover(
+        targets,
+        now,
+        staleHeartbeatMs,
+        maxClockSkewMs,
+      );
+      if (livenessBlock) {
+        throw Error(`cannot unlock active run (${livenessBlock}); pass force to override`);
+      }
+      const distinctRuns = [...new Set(targets.map((t) => t.run))];
+      for (const r of distinctRuns) {
+        const claimed = db
+          .prepare(
+            "SELECT owner FROM recovery_claims WHERE run=? AND lease_until > ?",
+          )
+          .get(r, now) as { owner?: string } | undefined;
+        if (claimed?.owner) {
+          throw Error(
+            `cannot unlock run under active recovery claim (${claimed.owner}); pass force to override`,
+          );
+        }
+      }
+    }
     const del = db.prepare("DELETE FROM locks WHERE target=? AND subject=?");
     for (const t of targets) del.run(t.target, t.subject);
+    if (force) {
+      const claims = db
+        .prepare("SELECT run FROM recovery_claims")
+        .all() as Array<{ run: string }>;
+      const delClaim = db.prepare("DELETE FROM recovery_claims WHERE run=?");
+      for (const c of claims) {
+        if (matchRun(c.run, runMatch)) delClaim.run(c.run);
+      }
+    }
     db.exec("COMMIT");
     return { released: targets.length };
   } catch (e) {

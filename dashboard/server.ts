@@ -363,7 +363,9 @@ export function createDashboardServer(
         const failures = listFailures(failuresDir, 50);
         const stats = history.getStats();
         const recentRuns = history.listRuns(8);
-        const activeLocks = liveState.locks.filter((l) => l.status === "active").length;
+        const activeLocks = liveState.locks.filter(
+          (l) => l.status === "active" || l.status === "cleaning",
+        ).length;
         const quarantinedLocks = liveState.locks.filter(
           (l) => l.status === "quarantine",
         ).length;

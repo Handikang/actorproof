@@ -202,6 +202,7 @@ export function runner(
   timeout = 60000,
   cleanupMs = 10000,
   onError?: ErrorHandler,
+  heartbeatMs = 5000,
 ): Runner {
   return {
     async execute<R extends Roles, A>(
@@ -231,6 +232,39 @@ export function runner(
         active = false;
       let heartbeat: NodeJS.Timeout | undefined;
       const owned = new Set<string>();
+      const updateMetaSyncImpl = (
+        marker: string,
+        patch: Readonly<Record<string, unknown>>,
+      ) => {
+        signal.throwIfAborted();
+        if (!active || !owned.has(marker)) {
+          throw Error("invalid meta update");
+        }
+        const existingRow = db
+          .prepare("SELECT meta FROM journal_meta WHERE marker=?")
+          .get(marker) as { meta?: string | null } | undefined;
+        let current: Record<string, unknown> = {};
+        if (typeof existingRow?.meta === "string" && existingRow.meta.trim()) {
+          try {
+            const parsed = JSON.parse(existingRow.meta);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              current = { ...(parsed as Record<string, unknown>) };
+            }
+          } catch {
+            // ignore malformed prior meta
+          }
+        }
+        const merged = { ...current, ...patch };
+        const metaJson = sanitizeJournalMeta(merged);
+        const updated = db
+          .prepare("UPDATE journal_meta SET meta=? WHERE marker=?")
+          .run(metaJson, marker);
+        if (!updated.changes) {
+          db.prepare(
+            "INSERT OR REPLACE INTO journal_meta(marker, handler_version, deployment_id, depends_on, meta, created_at) VALUES(?,NULL,NULL,NULL,?,?)",
+          ).run(marker, metaJson, Date.now());
+        }
+      };
       const journal: Journal = {
         async reserve(kind, owner, options?: JournalReserveOptions) {
           signal.throwIfAborted();
@@ -279,34 +313,10 @@ export function runner(
             throw Error("invalid binding");
         },
         async updateMeta(marker, patch) {
-          signal.throwIfAborted();
-          if (!active || !owned.has(marker)) {
-            throw Error("invalid meta update");
-          }
-          const existingRow = db
-            .prepare("SELECT meta FROM journal_meta WHERE marker=?")
-            .get(marker) as { meta?: string | null } | undefined;
-          let current: Record<string, unknown> = {};
-          if (typeof existingRow?.meta === "string" && existingRow.meta.trim()) {
-            try {
-              const parsed = JSON.parse(existingRow.meta);
-              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                current = { ...(parsed as Record<string, unknown>) };
-              }
-            } catch {
-              // ignore malformed prior meta
-            }
-          }
-          const merged = { ...current, ...patch };
-          const metaJson = sanitizeJournalMeta(merged);
-          const updated = db
-            .prepare("UPDATE journal_meta SET meta=? WHERE marker=?")
-            .run(metaJson, marker);
-          if (!updated.changes) {
-            db.prepare(
-              "INSERT OR REPLACE INTO journal_meta(marker, handler_version, deployment_id, depends_on, meta, created_at) VALUES(?,NULL,NULL,NULL,?,?)",
-            ).run(marker, metaJson, Date.now());
-          }
+          updateMetaSyncImpl(marker, patch);
+        },
+        updateMetaSync(marker, patch) {
+          updateMetaSyncImpl(marker, patch);
         },
       };
       const markers = () =>
@@ -334,7 +344,7 @@ export function runner(
         leases = Object.values(assigned);
         heartbeat = setInterval(() => {
           pool.renew(s, leases).catch(() => cancel.abort());
-        }, 5000);
+        }, Math.max(50, heartbeatMs));
         stage = "identity";
         const seen = new Set<string>();
         for (const role of Object.keys(scenario.roles)) {
@@ -367,76 +377,117 @@ export function runner(
         clearInterval(heartbeat);
         const interrupted = signal.aborted;
         cancel.abort();
-        const end = { ...s, signal: AbortSignal.timeout(cleanupMs) };
+        const cleanupCancel = new AbortController();
+        const cleanupSignal = AbortSignal.any([
+          AbortSignal.timeout(cleanupMs),
+          cleanupCancel.signal,
+        ]);
+        const end = { ...s, signal: cleanupSignal };
         const pending = () => {
           result.cleanup = "pending";
           quarantine = true;
         };
-        if (interrupted && leases.length) pending();
-        for (const row of sortJournalForCleanup(markers())) {
-          if (!owned.has(String(row.marker))) {
-            result.cleanup = "pending";
-            continue;
-          }
+        let cleanupLeaseValid = true;
+        let cleanupHeartbeat: NodeJS.Timeout | undefined;
+        if (leases.length) {
           try {
-            const marker = String(row.marker);
-            const entry = toJournalEntry(row);
-            let resourceToClean: Resource | null = null;
-            if (row.resource === null) {
-              const rawOutcome = await bounded(end.signal, () =>
-                adapter.reconcile(end, marker, entry),
-              );
-              const outcome = normalizeReconcileOutcome(rawOutcome);
-              if (outcome.status === "unknown") {
-                onError?.(
-                  "cleanup",
-                  new DiagnosticError(
-                    "RECONCILE_UNKNOWN",
-                    outcome.reason ??
-                      `Unable to prove absence of reserved ${row.kind} (${marker})`,
-                  ),
-                );
-                pending();
-                continue;
-              }
-              if (outcome.status === "found") {
-                resourceToClean = outcome.resource;
-              }
+            if (pool.beginCleanup) {
+              await pool.beginCleanup(end, leases);
             } else {
-              resourceToClean = {
-                id: String(row.resource),
-                kind: String(row.kind),
-                ownerRef: String(row.owner),
-              };
+              await pool.renew(end, leases);
             }
-            if (resourceToClean) {
-              if (
-                !owned.has(marker) ||
-                !resourceToClean.id ||
-                resourceToClean.ownerRef !== row.owner ||
-                resourceToClean.kind !== row.kind
-              )
-                throw Error();
-              const targetResource = resourceToClean;
-              await bounded(end.signal, () =>
-                adapter.cleanup(end, targetResource, entry),
-              );
-            }
-            db.prepare("DELETE FROM journal WHERE marker=?").run(marker);
-            db.prepare("DELETE FROM journal_meta WHERE marker=?").run(marker);
+            cleanupHeartbeat = setInterval(() => {
+              pool.renew(end, leases).catch((err) => {
+                cleanupLeaseValid = false;
+                onError?.("cleanup", err);
+                cleanupCancel.abort(err);
+              });
+            }, Math.max(50, heartbeatMs));
           } catch (err) {
+            cleanupLeaseValid = false;
             onError?.("cleanup", err);
             pending();
-            continue;
           }
         }
-        for (const a of Object.values(actors).reverse()) {
-          try {
-            await bounded(end.signal, () => adapter.close(end, a));
-          } catch (err) {
-            onError?.("close", err);
-            pending();
+        try {
+          if (interrupted && leases.length) pending();
+          for (const row of sortJournalForCleanup(markers())) {
+            if (!cleanupLeaseValid) {
+              pending();
+              continue;
+            }
+            if (!owned.has(String(row.marker))) {
+              result.cleanup = "pending";
+              continue;
+            }
+            try {
+              const marker = String(row.marker);
+              const entry = toJournalEntry(row);
+              let resourceToClean: Resource | null = null;
+              if (row.resource === null) {
+                const rawOutcome = await bounded(end.signal, () =>
+                  adapter.reconcile(end, marker, entry),
+                );
+                const outcome = normalizeReconcileOutcome(rawOutcome);
+                if (outcome.status === "unknown") {
+                  onError?.(
+                    "cleanup",
+                    new DiagnosticError(
+                      "RECONCILE_UNKNOWN",
+                      outcome.reason ??
+                        `Unable to prove absence of reserved ${row.kind} (${marker})`,
+                    ),
+                  );
+                  pending();
+                  continue;
+                }
+                if (outcome.status === "found") {
+                  resourceToClean = outcome.resource;
+                }
+              } else {
+                resourceToClean = {
+                  id: String(row.resource),
+                  kind: String(row.kind),
+                  ownerRef: String(row.owner),
+                };
+              }
+              if (resourceToClean) {
+                if (
+                  !owned.has(marker) ||
+                  !resourceToClean.id ||
+                  resourceToClean.ownerRef !== row.owner ||
+                  resourceToClean.kind !== row.kind
+                )
+                  throw Error();
+                const targetResource = resourceToClean;
+                await bounded(end.signal, () =>
+                  adapter.cleanup(end, targetResource, entry),
+                );
+              }
+              if (!cleanupLeaseValid) {
+                throw new DiagnosticError(
+                  "CLEANUP_LEASE_LOST",
+                  "Account lease lost during cleanup",
+                );
+              }
+              db.prepare("DELETE FROM journal WHERE marker=?").run(marker);
+              db.prepare("DELETE FROM journal_meta WHERE marker=?").run(marker);
+            } catch (err) {
+              onError?.("cleanup", err);
+              pending();
+              continue;
+            }
           }
+          for (const a of Object.values(actors).reverse()) {
+            try {
+              await bounded(end.signal, () => adapter.close(end, a));
+            } catch (err) {
+              onError?.("close", err);
+              pending();
+            }
+          }
+        } finally {
+          clearInterval(cleanupHeartbeat);
         }
         if (leases.length)
           try {

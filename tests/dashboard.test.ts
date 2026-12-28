@@ -143,7 +143,7 @@ test("Dashboard HTTP API serves overview, state unlock/purge, and failure forens
     });
     assert.equal(unlockBlocked.status, 409);
 
-    // 4. Purge journal then safe unlock succeeds
+    // 4. Purge journal: safe unlock still rejects fresh active lock, succeeds once stale
     const purgeRes = await fetch(`${base}/api/state/purge`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -151,6 +151,19 @@ test("Dashboard HTTP API serves overview, state unlock/purge, and failure forens
     });
     assert.equal(purgeRes.status, 200);
     assert.deepEqual(await purgeRes.json(), { deleted: 1 });
+
+    const unlockStillActive = await fetch(`${base}/api/state/unlock`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ run: "run-lock-1", force: false }),
+    });
+    assert.equal(unlockStillActive.status, 409);
+
+    const stAge = new State(dbPath);
+    stAge.db
+      .prepare("UPDATE locks SET heartbeat=? WHERE lease=?")
+      .run(Date.now() - 60_000, "lease-1");
+    stAge.close();
 
     const unlockOk = await fetch(`${base}/api/state/unlock`, {
       method: "POST",

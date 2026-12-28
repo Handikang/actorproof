@@ -36,6 +36,7 @@ export type {
   Runner,
   Scenario,
   Scope,
+  StepExternalRef,
   StepRecord,
   StepStatus,
   Target,
@@ -91,6 +92,7 @@ export {
 export {
   recoverPendingJournal,
   type RecoverJournalOptions,
+  type RecoveryDeploymentPolicy,
 } from "./core/recover.ts";
 
 export {
@@ -99,16 +101,29 @@ export {
 } from "./core/cases.ts";
 
 export {
+  DEFAULT_MAX_CLOCK_SKEW_MS,
+  DEFAULT_RECOVERY_CLAIM_LEASE_MS,
+  DEFAULT_STALE_HEARTBEAT_MS,
   State,
+  claimRunForRecovery,
+  inspectRecoveryClaims,
   inspectState,
+  isRecoveryClaimActive,
   key,
   pool,
   purgeJournal,
+  purgeJournalIfClaimed,
+  releaseRecoveryClaim,
+  renewRecoveryClaim,
   targetKey,
   unlockRun,
+  unlockRunIfClaimed,
   type Account,
   type JournalRow,
   type LockRow,
+  type RecoveryClaimOptions,
+  type RecoveryClaimResult,
+  type RecoveryClaimRow,
 } from "./core/state.ts";
 
 export {
@@ -127,8 +142,10 @@ export {
 export {
   buildBatchReport,
   computeExternalCoverage,
+  coverageKey,
   loadDeployManifest,
   loadDocSnapshot,
+  normalizeCoverageSource,
   renderBatchReportMarkdown,
   verifyDeployManifest,
   writeBatchReports,

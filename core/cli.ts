@@ -20,7 +20,7 @@ const usage = `Usage:
   node core/cli.ts profiles [--json]
   node core/cli.ts run <plugin> [cases...] [--profile <name>] [--local] [--direct] [--keep-open] [--origin <url>] [--ui-origin <url>] [--api-prefix <prefix>] [--manifest <path>] [--expect-commit <sha>] [--doc-source <ref>] [--doc-snapshot <path>] [--doc-method <mcp|browser|xlsx|csv|local>] [--doc-total-rows <n>] [--doc-last-row <id>] [--doc-complete] [--doc-truncated] [--report-json <path>] [--report-md <path>]
   node core/cli.ts status [--db <path>] [--json]
-  node core/cli.ts recover <plugin> [--db <path>] [--run <runId|runKey>] [--local] [--direct] [--origin <url>] [--manifest <path>] [--json]
+  node core/cli.ts recover <plugin> [--db <path>] [--run <runId|runKey>] [--local] [--direct] [--origin <url>] [--manifest <path>] [--expected-deployment-id <id>] [--stale-heartbeat-ms <ms>] [--json]
   node core/cli.ts unlock --run <runId|runKey> [--force] [--db <path>]
   node core/cli.ts purge --marker <marker> [--db <path>]
   node core/cli.ts failures [--dir <path>] [--limit <n>] [--json]`;
@@ -171,6 +171,8 @@ if (
       "api-prefix": { type: "string" },
       manifest: { type: "string" },
       "expect-commit": { type: "string" },
+      "expected-deployment-id": { type: "string" },
+      "stale-heartbeat-ms": { type: "string" },
       "doc-source": { type: "string" },
       "doc-snapshot": { type: "string" },
       "doc-method": { type: "string" },
@@ -434,6 +436,9 @@ if (
         } else {
           const config = loadConfig();
           const { profile } = resolveProfile(config, values.profile);
+          const parsedStale = values["stale-heartbeat-ms"]
+            ? Number.parseInt(values["stale-heartbeat-ms"], 10)
+            : undefined;
           const report = await target.recover({
             dbPath: values.db,
             runMatch: values.run,
@@ -441,6 +446,10 @@ if (
             direct: values.direct || Boolean(profile.direct),
             origin: values.origin ?? profile.origin,
             manifestPath: values.manifest,
+            expectedDeploymentId: values["expected-deployment-id"],
+            ...(parsedStale !== undefined && Number.isFinite(parsedStale)
+              ? { staleHeartbeatMs: parsedStale }
+              : {}),
           });
           if (values.json) {
             console.log(JSON.stringify(report, null, 2));

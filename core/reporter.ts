@@ -179,6 +179,18 @@ function combineCoverageStatuses(
   return "NOT_RUN";
 }
 
+export function normalizeCoverageSource(source: string, sheet?: string): string {
+  const base = source.trim() || "-";
+  const cleanSheet = sheet?.trim();
+  if (!cleanSheet) return base;
+  if (base.endsWith(`#${cleanSheet}`)) return base;
+  return `${base}#${cleanSheet}`;
+}
+
+export function coverageKey(source: string, caseId: string, sheet?: string): string {
+  return JSON.stringify([normalizeCoverageSource(source, sheet), caseId]);
+}
+
 export function computeExternalCoverage(
   cases: readonly BatchCaseReport[],
   docSource?: string,
@@ -195,17 +207,21 @@ export function computeExternalCoverage(
     evidences: string[];
     notes: string[];
   };
-  const byExtId = new Map<string, Agg>();
+  const byKey = new Map<string, Agg>();
+  const ambiguities: string[] = [];
 
   const touch = (
+    source: string,
     caseId: string,
-    defaults: { source: string; title: string; priority: string },
+    defaults: { title: string; priority: string },
   ): Agg => {
-    let agg = byExtId.get(caseId);
+    const normSource = normalizeCoverageSource(source);
+    const k = coverageKey(normSource, caseId);
+    let agg = byKey.get(k);
     if (!agg) {
       agg = {
         caseId,
-        source: defaults.source,
+        source: normSource,
         title: defaults.title,
         priority: defaults.priority,
         autoCaseIds: [],
@@ -215,7 +231,7 @@ export function computeExternalCoverage(
         evidences: [],
         notes: [],
       };
-      byExtId.set(caseId, agg);
+      byKey.set(k, agg);
     } else {
       if (agg.priority === "-" && defaults.priority !== "-") {
         agg.priority = defaults.priority;
@@ -229,56 +245,130 @@ export function computeExternalCoverage(
 
   for (const c of cases) {
     const steps = c.steps ?? [];
-    const stepStatesByExt = new Map<string, StepStatus[]>();
+    const normalizedRefs = (c.externalRefs ?? []).map((ref) => ({
+      ref,
+      source: normalizeCoverageSource(ref.source, ref.sheet),
+      key: coverageKey(ref.source, ref.caseId, ref.sheet),
+    }));
+    const uniqueCaseSources = [...new Set(normalizedRefs.map((r) => r.source))];
+    const refSourcesByCaseId = new Map<string, string[]>();
+    for (const nr of normalizedRefs) {
+      const list = refSourcesByCaseId.get(nr.ref.caseId) ?? [];
+      if (!list.includes(nr.source)) list.push(nr.source);
+      refSourcesByCaseId.set(nr.ref.caseId, list);
+    }
+
+    const stepStatesByKey = new Map<
+      string,
+      { source: string; caseId: string; states: StepStatus[] }
+    >();
+    const ambiguousKeys = new Map<string, string[]>();
     let anyStepHasExtRef = false;
+
+    const addStepState = (source: string, caseId: string, status: StepStatus) => {
+      const normSource = normalizeCoverageSource(source);
+      const k = coverageKey(normSource, caseId);
+      let entry = stepStatesByKey.get(k);
+      if (!entry) {
+        entry = { source: normSource, caseId, states: [] };
+        stepStatesByKey.set(k, entry);
+      }
+      entry.states.push(status);
+    };
+
     for (const s of steps) {
+      if (s.externalRefs?.length) {
+        anyStepHasExtRef = true;
+        for (const extRef of s.externalRefs) {
+          addStepState(
+            normalizeCoverageSource(extRef.source, extRef.sheet),
+            extRef.caseId,
+            s.status,
+          );
+        }
+      }
       for (const extId of s.externalCaseIds ?? []) {
         anyStepHasExtRef = true;
-        const list = stepStatesByExt.get(extId) ?? [];
-        list.push(s.status);
-        stepStatesByExt.set(extId, list);
+        const candidateSources = refSourcesByCaseId.get(extId) ?? [];
+        if (candidateSources.length === 1) {
+          addStepState(candidateSources[0], extId, s.status);
+        } else if (candidateSources.length > 1) {
+          const msg = `用例 ${c.id} 步骤 "${s.name}" 的裸编号 "${extId}" 同时匹配多个来源 (${candidateSources.join(", ")})，无法消歧；请改用结构化 externalRefs`;
+          if (!ambiguities.includes(msg)) ambiguities.push(msg);
+          for (const src of candidateSources) {
+            const k = coverageKey(src, extId);
+            const notes = ambiguousKeys.get(k) ?? [];
+            if (!notes.includes(msg)) notes.push(msg);
+            ambiguousKeys.set(k, notes);
+          }
+        } else if (uniqueCaseSources.length === 1) {
+          addStepState(uniqueCaseSources[0], extId, s.status);
+        } else if (uniqueCaseSources.length > 1) {
+          const msg = `用例 ${c.id} 步骤 "${s.name}" 的裸编号 "${extId}" 未声明来源，且当前场景关联多个文档 (${uniqueCaseSources.join(", ")})，存在映射歧义`;
+          if (!ambiguities.includes(msg)) ambiguities.push(msg);
+          for (const src of uniqueCaseSources) {
+            const k = coverageKey(src, extId);
+            const notes = ambiguousKeys.get(k) ?? [];
+            if (!notes.includes(msg)) notes.push(msg);
+            ambiguousKeys.set(k, notes);
+          }
+        } else {
+          addStepState(docSource ?? "-", extId, s.status);
+        }
       }
     }
+
     const hadStepFailure = steps.some((s) => s.status === "failed");
     const seenInCase = new Set<string>();
 
     const record = (
-      extId: string,
-      meta: { source: string; title: string; priority: string },
+      source: string,
+      caseId: string,
+      meta: { title: string; priority: string },
       status: ExternalCoverageStatus,
-      note?: string,
+      notes?: readonly string[],
     ) => {
-      const agg = touch(extId, meta);
+      const agg = touch(source, caseId, meta);
       if (!agg.autoCaseIds.includes(c.id)) agg.autoCaseIds.push(c.id);
       agg.statuses.push(status);
       agg.cleanups.push(c.result.cleanup);
       agg.evidenceLevels.push(c.evidenceLevel);
-      if (c.evidencePath && status === "FAILED" && !agg.evidences.includes(c.evidencePath)) {
+      if (
+        c.evidencePath &&
+        (status === "FAILED" || status === "BLOCKED") &&
+        !agg.evidences.includes(c.evidencePath)
+      ) {
         agg.evidences.push(c.evidencePath);
       }
-      if (note && !agg.notes.includes(note)) {
-        agg.notes.push(note);
+      for (const note of notes ?? []) {
+        if (note && !agg.notes.includes(note)) {
+          agg.notes.push(note);
+        }
       }
     };
 
-    for (const ref of c.externalRefs ?? []) {
-      seenInCase.add(ref.caseId);
-      const mappedStates = stepStatesByExt.get(ref.caseId);
+    for (const nr of normalizedRefs) {
+      seenInCase.add(nr.key);
+      const ambigNotes = ambiguousKeys.get(nr.key);
+      const mapped = stepStatesByKey.get(nr.key);
       let status: ExternalCoverageStatus;
-      let note: string | undefined;
-      if (mappedStates?.length) {
-        status = resolveStatusFromStepStates(mappedStates);
+      const notes: string[] = [];
+      if (ambigNotes?.length) {
+        status = "BLOCKED";
+        notes.push(...ambigNotes);
+      } else if (mapped?.states.length) {
+        status = resolveStatusFromStepStates(mapped.states);
       } else if (steps.length > 0 && anyStepHasExtRef) {
-        // Steps exist with explicit externalCaseIds, but this planned ref never executed.
+        // Steps exist with explicit external references, but this planned ref never executed.
         if (c.result.outcome === "blocked") {
           status = "BLOCKED";
-          note = "用例前置阻塞，未执行";
+          notes.push("用例前置阻塞，未执行");
         } else if (hadStepFailure) {
           status = "SKIPPED";
-          note = "前序步骤失败，未执行";
+          notes.push("前序步骤失败，未执行");
         } else {
           status = "NOT_RUN";
-          note = "已声明但未执行对应检查步骤";
+          notes.push("已声明但未执行对应检查步骤");
         }
       } else if (c.passed) {
         status = "PASSED";
@@ -288,32 +378,49 @@ export function computeExternalCoverage(
         status = "FAILED";
       }
       record(
-        ref.caseId,
+        nr.source,
+        nr.ref.caseId,
         {
-          source: ref.source,
-          title: ref.title ?? c.description ?? c.name,
-          priority: ref.priority ?? "-",
+          title: nr.ref.title ?? c.description ?? c.name,
+          priority: nr.ref.priority ?? "-",
         },
         status,
-        note,
+        notes,
       );
     }
 
-    for (const [extId, states] of stepStatesByExt.entries()) {
-      if (seenInCase.has(extId)) continue;
+    for (const [k, mapped] of stepStatesByKey.entries()) {
+      if (seenInCase.has(k)) continue;
+      seenInCase.add(k);
       record(
-        extId,
+        mapped.source,
+        mapped.caseId,
         {
-          source: docSource ?? "-",
           title: c.description ?? c.name,
           priority: "-",
         },
-        resolveStatusFromStepStates(states),
+        resolveStatusFromStepStates(mapped.states),
+      );
+    }
+
+    // Ensure undeclared ambiguous step references still appear as BLOCKED rows so they are never silently dropped
+    for (const [k, ambigNotes] of ambiguousKeys.entries()) {
+      if (seenInCase.has(k)) continue;
+      const [src, cid] = JSON.parse(k) as [string, string];
+      record(
+        src,
+        cid,
+        {
+          title: c.description ?? c.name,
+          priority: "-",
+        },
+        "BLOCKED",
+        ambigNotes,
       );
     }
   }
 
-  if (!byExtId.size) return undefined;
+  if (!byKey.size) return undefined;
 
   const rows: ExternalCoverageRow[] = [];
   let passed = 0;
@@ -323,7 +430,7 @@ export function computeExternalCoverage(
   let notRun = 0;
   let partial = 0;
 
-  for (const agg of byExtId.values()) {
+  for (const agg of byKey.values()) {
     const status = combineCoverageStatuses(agg.statuses);
     const cleanup = agg.cleanups.includes("pending") ? "pending" : "clean";
     const evidenceLevel = combineEvidenceLevels(agg.evidenceLevels);
@@ -365,6 +472,7 @@ export function computeExternalCoverage(
     partial,
     passRate,
     executedRate,
+    ...(ambiguities.length ? { ambiguities } : {}),
     rows,
   };
 }
@@ -431,7 +539,8 @@ export function buildBatchReport(input: {
       coverage.blocked === 0 &&
       coverage.skipped === 0 &&
       coverage.notRun === 0 &&
-      coverage.partial === 0);
+      coverage.partial === 0 &&
+      !(coverage.ambiguities && coverage.ambiguities.length > 0));
 
   return {
     schemaVersion: 2,
@@ -620,18 +729,43 @@ export function renderBatchReportMarkdown(
       `> 文档项统计：共 ${coverage.total} 项｜通过 ${coverage.passed}｜失败 ${coverage.failed}｜部分通过 ${coverage.partial}｜跳过 ${coverage.skipped}｜未执行 ${coverage.notRun}｜阻塞 ${coverage.blocked}｜执行覆盖率 ${coverage.executedRate === null ? "N/A" : `${coverage.executedRate}%`}｜已执行通过率 ${coverage.passRate === null ? "N/A" : `${coverage.passRate}%`}`,
     );
     lines.push("");
-    lines.push(
-      "| 文档用例号 | 优先级 | 用例标题 | 关联自动化用例 | 验证等级 | 结论 | 清理状态 | 证据 / 说明 |",
-    );
-    lines.push("|---|---|---|---|---|---|---|---|");
+    if (coverage.ambiguities?.length) {
+      lines.push("> ⚠️ **检测到文档用例映射歧义**（以下项已阻塞，禁止自动归入通过）：");
+      for (const amb of coverage.ambiguities) {
+        lines.push(`> - ${mdCell(amb)}`);
+      }
+      lines.push("");
+    }
+    const uniqueSources = new Set(coverage.rows.map((r) => r.source));
+    const showSourceColumn = uniqueSources.size > 1;
+    if (showSourceColumn) {
+      lines.push(
+        "| 文档来源 | 文档用例号 | 优先级 | 用例标题 | 关联自动化用例 | 验证等级 | 结论 | 清理状态 | 证据 / 说明 |",
+      );
+      lines.push("|---|---|---|---|---|---|---|---|---|");
+    } else {
+      lines.push(
+        "| 文档用例号 | 优先级 | 用例标题 | 关联自动化用例 | 验证等级 | 结论 | 清理状态 | 证据 / 说明 |",
+      );
+      lines.push("|---|---|---|---|---|---|---|---|");
+    }
     for (const r of coverage.rows) {
       const evParts = [
         r.evidence ? `\`${r.evidence}\`` : null,
         r.note ? mdCell(r.note) : null,
       ].filter(Boolean);
-      lines.push(
-        `| ${mdCell(r.caseId)} | ${mdCell(r.priority)} | ${mdCell(r.title)} | \`${mdCell(r.autoCaseIds.join(", "))}\` | ${mdCell(r.evidenceLevel)} | ${mdCell(r.status)} | ${mdCell(r.cleanup)} | ${evParts.length ? evParts.join("；") : "-"} |`,
-      );
+      const cols = [
+        ...(showSourceColumn ? [`\`${mdCell(r.source)}\``] : []),
+        mdCell(r.caseId),
+        mdCell(r.priority),
+        mdCell(r.title),
+        `\`${mdCell(r.autoCaseIds.join(", "))}\``,
+        mdCell(r.evidenceLevel),
+        mdCell(r.status),
+        mdCell(r.cleanup),
+        evParts.length ? evParts.join("；") : "-",
+      ];
+      lines.push(`| ${cols.join(" | ")} |`);
     }
     lines.push("");
   }
@@ -698,8 +832,14 @@ export function renderBatchReportMarkdown(
       lines.push("| 步骤 ID | 步骤名称 | 映射用例号 | 状态 | 预期 | 实际 | 耗时(ms) |");
       lines.push("|---|---|---|---|---|---|---|");
       for (const s of c.steps ?? []) {
+        const refLabels = [
+          ...(s.externalRefs?.map(
+            (r) => `${normalizeCoverageSource(r.source, r.sheet)}:${r.caseId}`,
+          ) ?? []),
+          ...(s.externalCaseIds ?? []),
+        ];
         lines.push(
-          `| \`${mdCell(s.id)}\` | ${mdCell(s.name)} | ${mdCell(s.externalCaseIds?.join(","))} | ${s.status.toUpperCase()} | ${mdCell(s.expected)} | ${mdCell(s.actual)} | ${s.durationMs} |`,
+          `| \`${mdCell(s.id)}\` | ${mdCell(s.name)} | ${mdCell(refLabels.join(","))} | ${s.status.toUpperCase()} | ${mdCell(s.expected)} | ${mdCell(s.actual)} | ${s.durationMs} |`,
         );
       }
       lines.push("");

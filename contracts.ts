@@ -26,6 +26,7 @@ export type Actors<R extends Roles, A> = { readonly [K in keyof R]: A };
 export type Pool = {
   acquire<R extends Roles>(scope: Scope, roles: R): Promise<Actors<R, Lease>>;
   renew(scope: Scope, leases: readonly Lease[]): Promise<void>;
+  beginCleanup?(scope: Scope, leases: readonly Lease[]): Promise<void>;
   release(
     scope: Scope,
     leases: readonly Lease[],
@@ -66,6 +67,10 @@ export type Journal = {
     reservation: string,
     patch: Readonly<Record<string, unknown>>,
   ): Promise<void>;
+  updateMetaSync?(
+    reservation: string,
+    patch: Readonly<Record<string, unknown>>,
+  ): void;
 };
 export type Adapter<A> = {
   verifyTarget(scope: Scope): Promise<void>;
@@ -107,14 +112,21 @@ export type Runner = {
 export type ExternalCaseRef = Readonly<{
   source: string;
   caseId: string;
+  sheet?: string;
   title?: string;
   priority?: string;
+}>;
+export type StepExternalRef = Readonly<{
+  source: string;
+  caseId: string;
+  sheet?: string;
 }>;
 export type StepStatus = "passed" | "failed" | "skipped" | "not_run";
 export type StepRecord = Readonly<{
   id: string;
   name: string;
   externalCaseIds?: readonly string[];
+  externalRefs?: readonly StepExternalRef[];
   status: StepStatus;
   expected?: string;
   actual?: string;
@@ -168,6 +180,7 @@ export type ExternalCoverageSummary = Readonly<{
   partial: number;
   passRate: number | null;
   executedRate: number | null;
+  ambiguities?: readonly string[];
   rows: readonly ExternalCoverageRow[];
 }>;
 export type DeployMigrationDrift = Readonly<{
@@ -306,6 +319,10 @@ export type PluginRecoverOptions = Readonly<{
   direct?: boolean;
   origin?: string;
   manifestPath?: string;
+  expectedDeploymentId?: string;
+  allowDeploymentMismatch?: boolean;
+  staleHeartbeatMs?: number;
+  claimLeaseMs?: number;
   signal?: AbortSignal;
 }>;
 export type TestPlugin = {

@@ -12,7 +12,18 @@ import {
   normalizeReconcileOutcome,
   sortJournalForCleanup,
 } from "./runner.ts";
-import { purgeJournal, unlockRun, type State } from "./state.ts";
+import {
+  DEFAULT_MAX_CLOCK_SKEW_MS,
+  DEFAULT_RECOVERY_CLAIM_LEASE_MS,
+  DEFAULT_STALE_HEARTBEAT_MS,
+  claimRunForRecovery,
+  isRecoveryClaimActive,
+  purgeJournalIfClaimed,
+  releaseRecoveryClaim,
+  renewRecoveryClaim,
+  unlockRunIfClaimed,
+  type State,
+} from "./state.ts";
 
 type PersistedRow = {
   rowid: number;
@@ -106,6 +117,8 @@ function matchesRunFilter(rawRun: string, filter: string): boolean {
   return Boolean(parsed && parsed.runId === filter);
 }
 
+export type RecoveryDeploymentPolicy = "if-recorded" | "require" | "none";
+
 export type RecoverJournalOptions<Ctx = unknown> = {
   target: Pick<Target, "project" | "environment" | "origin">;
   registry: ResourceRegistry<Ctx>;
@@ -117,24 +130,71 @@ export type RecoverJournalOptions<Ctx = unknown> = {
     | { ok: false; reason: string }
   >;
   expectedDeploymentId?: string;
+  /**
+   * Controls deployment fingerprint enforcement when `allowDeploymentMismatch` is not set:
+   * - `"if-recorded"` (default): any journal row carrying a deploymentId MUST match `expectedDeploymentId`
+   *   (missing current ID blocks); rows without deploymentId are only allowed when the current environment
+   *   also has no deploymentId.
+   * - `"require"`: both the current environment and every journal row MUST have matching deploymentIds
+   *   (use for fingerprinted environments like Kiri).
+   * - `"none"`: disables deploymentId matching (only for environments explicitly opting out).
+   */
+  deploymentPolicy?: RecoveryDeploymentPolicy;
+  /**
+   * Optional pre-flight deployment failure reason reported by the plugin (e.g. manifest missing,
+   * invalid JSON, status=deploying/failed, or expectedDeploymentId vs manifest conflict).
+   * When set (and `!allowDeploymentMismatch`), every target-matching row is blocked with this
+   * exact reason and zero delete/purge/unlock calls occur.
+   */
+  deploymentCheckFailureReason?: string;
   allowDeploymentMismatch?: boolean;
   runMatch?: string;
   verifyTimeoutMs?: number;
   releaseResolvedRunLocks?: boolean;
+  /** Heartbeat staleness threshold (ms) before an `active`/`cleaning` lock is considered dead. Default 20000ms. */
+  staleHeartbeatMs?: number;
+  /** Exclusive recovery claim lease TTL (ms). Default 30000ms. */
+  claimLeaseMs?: number;
+  /** Maximum tolerated future clock skew on lock heartbeats (ms). Default 5000ms. */
+  maxClockSkewMs?: number;
+  /** Human-readable identifier of the recovering process/worker. */
+  recoveryOwner?: string;
+  /** Automatically renew the recovery claim while long-running deletes execute. Default true. */
+  autoRenewClaim?: boolean;
+  /** Optional clock provider for deterministic testing. */
+  now?: () => number;
   signal?: AbortSignal;
 };
 
 /**
  * Cross-process journal recovery engine.
- * Reads persisted `journal` + `journal_meta` rows, verifies target environment,
- * deployment ID, handler version compatibility, and owner identity before issuing
- * any reconcile or delete request. Any mismatch or missing metadata blocks safely
- * with ZERO delete requests and preserves the original journal row.
+ * Acquires exclusive per-run recovery ownership inside a short SQLite transaction
+ * (rejecting active, cleaning, abnormal-heartbeat, or already-claimed runs), verifies
+ * target environment, deployment fingerprint, handler version compatibility, and owner
+ * identity before issuing any reconcile or delete request, and re-verifies claim ownership
+ * before purging journal rows or releasing locks.
  */
 export async function recoverPendingJournal<Ctx>(
   state: State,
   options: RecoverJournalOptions<Ctx>,
 ): Promise<JournalRecoveryReport> {
+  const nowFn = options.now ?? (() => Date.now());
+  const deploymentPolicy: RecoveryDeploymentPolicy =
+    options.deploymentPolicy ?? "if-recorded";
+  const claimLeaseMs = Math.max(
+    1,
+    options.claimLeaseMs ?? DEFAULT_RECOVERY_CLAIM_LEASE_MS,
+  );
+  const staleHeartbeatMs = Math.max(
+    0,
+    options.staleHeartbeatMs ?? DEFAULT_STALE_HEARTBEAT_MS,
+  );
+  const maxClockSkewMs = Math.max(
+    0,
+    options.maxClockSkewMs ?? DEFAULT_MAX_CLOCK_SKEW_MS,
+  );
+  const autoRenewClaim = options.autoRenewClaim ?? true;
+
   const rows = state.db
     .prepare(
       `SELECT j.rowid, j.marker, j.run, j.kind, j.owner, j.resource,
@@ -148,38 +208,44 @@ export async function recoverPendingJournal<Ctx>(
   const filtered = options.runMatch
     ? rows.filter((r) => matchesRunFilter(r.run, options.runMatch!))
     : rows;
-  const ordered = sortJournalForCleanup(filtered);
+
+  // Group rows by run so exclusive recovery ownership and cleanup ordering are scoped per run.
+  const rowsByRun = new Map<string, PersistedRow[]>();
+  for (const row of filtered) {
+    const group = rowsByRun.get(row.run);
+    if (group) group.push(row);
+    else rowsByRun.set(row.run, [row]);
+  }
 
   const items: JournalRecoveryItem[] = [];
-  const touchedRuns = new Set<string>();
   let cleaned = 0;
   let blocked = 0;
   let failed = 0;
+  let releasedLocks = 0;
 
-  for (const row of ordered) {
+  const pushBlocked = (entry: JournalEntry, reason: string) => {
+    blocked++;
+    items.push({
+      marker: entry.marker,
+      kind: entry.kind,
+      ownerRef: entry.ownerRef,
+      resourceId: entry.resourceId ?? null,
+      handlerVersion: entry.handlerVersion ?? null,
+      deploymentId: entry.deploymentId ?? null,
+      status: "blocked",
+      action: "skipped",
+      reason,
+    });
+  };
+
+  for (const [rawRun, groupRows] of rowsByRun.entries()) {
     options.signal?.throwIfAborted();
-    const entry = parseEntry(row);
-    const parsedRun = parseRunKey(row.run);
-    touchedRuns.add(row.run);
+    const ordered = sortJournalForCleanup(groupRows);
+    const parsedRun = parseRunKey(rawRun);
 
-    const recordBlocked = (reason: string) => {
-      blocked++;
-      items.push({
-        marker: entry.marker,
-        kind: entry.kind,
-        ownerRef: entry.ownerRef,
-        resourceId: entry.resourceId ?? null,
-        handlerVersion: entry.handlerVersion ?? null,
-        deploymentId: entry.deploymentId ?? null,
-        status: "blocked",
-        action: "skipped",
-        reason,
-      });
-    };
-
-    // 1. Target project / environment / origin must strictly match
+    // 1. Target project / environment / origin must strictly match BEFORE claiming or issuing requests
     if (!parsedRun) {
-      recordBlocked("MALFORMED_RUN_KEY");
+      for (const row of ordered) pushBlocked(parseEntry(row), "MALFORMED_RUN_KEY");
       continue;
     }
     if (
@@ -187,168 +253,284 @@ export async function recoverPendingJournal<Ctx>(
       parsedRun.environment !== options.target.environment ||
       parsedRun.origin !== options.target.origin
     ) {
-      recordBlocked(
-        `TARGET_ENV_MISMATCH:journal=${parsedRun.project}/${parsedRun.environment}/${parsedRun.origin},current=${options.target.project}/${options.target.environment}/${options.target.origin}`,
-      );
+      const reason = `TARGET_ENV_MISMATCH:journal=${parsedRun.project}/${parsedRun.environment}/${parsedRun.origin},current=${options.target.project}/${options.target.environment}/${options.target.origin}`;
+      for (const row of ordered) pushBlocked(parseEntry(row), reason);
       continue;
     }
 
-    // 2. Legacy rows or rows missing handlerVersion cannot be auto-recovered safely
-    if (entry.legacy || !entry.handlerVersion) {
-      recordBlocked("LEGACY_OR_MISSING_HANDLER_VERSION");
-      continue;
-    }
-
-    // 3. Deployment ID guard (when caller specifies an active deployment)
-    if (options.expectedDeploymentId && !options.allowDeploymentMismatch) {
-      if (!entry.deploymentId) {
-        recordBlocked("MISSING_DEPLOYMENT_ID");
-        continue;
+    // 1b. Pre-flight deployment failure reported by environment/plugin (manifest missing/corrupt/deploying/failed/conflict)
+    if (
+      options.deploymentCheckFailureReason &&
+      !options.allowDeploymentMismatch
+    ) {
+      for (const row of ordered) {
+        pushBlocked(parseEntry(row), options.deploymentCheckFailureReason);
       }
-      if (entry.deploymentId !== options.expectedDeploymentId) {
-        recordBlocked(
-          `DEPLOYMENT_ID_MISMATCH:journal=${entry.deploymentId},current=${options.expectedDeploymentId}`,
-        );
-        continue;
-      }
-    }
-
-    // 4. Handler version compatibility check BEFORE acquiring/sending requests
-    if (!options.registry.has(entry.kind)) {
-      recordBlocked(`NO_RESOURCE_HANDLER:${entry.kind}`);
-      continue;
-    }
-    const handler = options.registry.resolve(entry.kind, entry.handlerVersion);
-    if (!handler) {
-      recordBlocked(
-        `INCOMPATIBLE_HANDLER_VERSION:${entry.kind}@${entry.handlerVersion}`,
-      );
       continue;
     }
 
-    // 5. Re-acquire & verify runtime identity context for this entry
-    let ctx: Ctx;
+    // 2. Acquire exclusive per-run recovery ownership in a short SQLite transaction
+    const claim = claimRunForRecovery(state, rawRun, {
+      owner: options.recoveryOwner,
+      leaseMs: claimLeaseMs,
+      staleHeartbeatMs,
+      maxClockSkewMs,
+      now: nowFn(),
+    });
+    if (!claim.ok) {
+      for (const row of ordered) pushBlocked(parseEntry(row), claim.reason);
+      continue;
+    }
+
+    const claimAbort = new AbortController();
+    const effectiveSignal = options.signal
+      ? AbortSignal.any([options.signal, claimAbort.signal])
+      : claimAbort.signal;
+    let claimLost = false;
+    let renewTimer: NodeJS.Timeout | undefined;
+    if (autoRenewClaim) {
+      const renewEvery = Math.max(50, Math.floor(claimLeaseMs / 3));
+      renewTimer = setInterval(() => {
+        try {
+          const renewed = renewRecoveryClaim(
+            state,
+            rawRun,
+            claim.claimId,
+            claimLeaseMs,
+            nowFn(),
+          );
+          if (!renewed.ok) {
+            claimLost = true;
+            claimAbort.abort(new DiagnosticError("RECOVERY_CLAIM_LOST"));
+          }
+        } catch {
+          claimLost = true;
+          claimAbort.abort(new DiagnosticError("RECOVERY_CLAIM_LOST"));
+        }
+      }, renewEvery);
+      renewTimer.unref?.();
+    }
+
     try {
-      const resolved = await options.resolveContext(entry);
-      if (!resolved.ok) {
-        recordBlocked(resolved.reason);
-        continue;
-      }
-      ctx = resolved.ctx;
-    } catch (err) {
-      recordBlocked(
-        err instanceof DiagnosticError
-          ? `${err.code}:${err.message}`
-          : `IDENTITY_RESOLUTION_FAILED:${err instanceof Error ? err.message : String(err)}`,
-      );
-      continue;
-    }
+      for (const row of ordered) {
+        options.signal?.throwIfAborted();
+        const entry = parseEntry(row);
 
-    // 6. Execute reconcile (if unbound) and cleanup + verifyAbsent
-    try {
-      let targetResource: Resource | null = null;
-      if (entry.resourceId === null || entry.resourceId === undefined) {
-        const outcome: ReconcileOutcome = normalizeReconcileOutcome(
-          await options.registry.reconcile(
-            ctx,
-            entry.kind,
-            {
-              marker: entry.marker,
-              ownerRef: entry.ownerRef,
-              meta: entry.meta,
-            },
-            { handlerVersion: entry.handlerVersion },
-          ),
-        );
-        if (outcome.status === "unknown") {
-          recordBlocked(outcome.reason ?? "RECONCILE_UNKNOWN");
+        if (
+          claimLost ||
+          !isRecoveryClaimActive(state, rawRun, claim.claimId, nowFn())
+        ) {
+          claimLost = true;
+          pushBlocked(entry, "RECOVERY_CLAIM_LOST");
           continue;
         }
-        if (outcome.status === "absent") {
-          purgeJournal(state, entry.marker);
+
+        // 3. Legacy rows or rows missing handlerVersion cannot be auto-recovered safely
+        if (entry.legacy || !entry.handlerVersion) {
+          pushBlocked(entry, "LEGACY_OR_MISSING_HANDLER_VERSION");
+          continue;
+        }
+
+        // 5. Deployment ID guard (strict default: recorded deployment ID must match current deployment ID)
+        if (!options.allowDeploymentMismatch && deploymentPolicy !== "none") {
+          const currentDepId = options.expectedDeploymentId?.trim() || undefined;
+          const journalDepId = entry.deploymentId?.trim() || undefined;
+          if (journalDepId) {
+            if (!currentDepId) {
+              pushBlocked(entry, "MISSING_CURRENT_DEPLOYMENT_ID");
+              continue;
+            }
+            if (journalDepId !== currentDepId) {
+              pushBlocked(
+                entry,
+                `DEPLOYMENT_ID_MISMATCH:journal=${journalDepId},current=${currentDepId}`,
+              );
+              continue;
+            }
+          } else if (deploymentPolicy === "require" || currentDepId) {
+            pushBlocked(entry, "MISSING_JOURNAL_DEPLOYMENT_ID");
+            continue;
+          }
+        }
+
+        // 6. Handler version compatibility check BEFORE acquiring/sending requests
+        if (!options.registry.has(entry.kind)) {
+          pushBlocked(entry, `NO_RESOURCE_HANDLER:${entry.kind}`);
+          continue;
+        }
+        const handler = options.registry.resolve(entry.kind, entry.handlerVersion);
+        if (!handler) {
+          pushBlocked(
+            entry,
+            `INCOMPATIBLE_HANDLER_VERSION:${entry.kind}@${entry.handlerVersion}`,
+          );
+          continue;
+        }
+
+        // 7. Re-acquire & verify runtime identity context for this entry
+        let ctx: Ctx;
+        try {
+          const resolved = await options.resolveContext(entry);
+          if (!resolved.ok) {
+            pushBlocked(entry, resolved.reason);
+            continue;
+          }
+          ctx = resolved.ctx;
+        } catch (err) {
+          pushBlocked(
+            entry,
+            err instanceof DiagnosticError
+              ? `${err.code}:${err.message}`
+              : `IDENTITY_RESOLUTION_FAILED:${err instanceof Error ? err.message : String(err)}`,
+          );
+          continue;
+        }
+
+        // Re-verify claim ownership right before network reconcile/delete
+        if (
+          claimLost ||
+          !isRecoveryClaimActive(state, rawRun, claim.claimId, nowFn())
+        ) {
+          claimLost = true;
+          pushBlocked(entry, "RECOVERY_CLAIM_LOST");
+          continue;
+        }
+
+        // 8. Execute reconcile (if unbound) and cleanup + verifyAbsent OUTSIDE any SQLite transaction
+        try {
+          let targetResource: Resource | null = null;
+          if (entry.resourceId === null || entry.resourceId === undefined) {
+            const outcome: ReconcileOutcome = normalizeReconcileOutcome(
+              await options.registry.reconcile(
+                ctx,
+                entry.kind,
+                {
+                  marker: entry.marker,
+                  ownerRef: entry.ownerRef,
+                  meta: entry.meta,
+                },
+                { handlerVersion: entry.handlerVersion },
+              ),
+            );
+            if (outcome.status === "unknown") {
+              pushBlocked(entry, outcome.reason ?? "RECONCILE_UNKNOWN");
+              continue;
+            }
+            if (outcome.status === "absent") {
+              const purged = purgeJournalIfClaimed(
+                state,
+                rawRun,
+                claim.claimId,
+                entry.marker,
+                nowFn(),
+              );
+              if (!purged.ok) {
+                claimLost = true;
+                pushBlocked(entry, purged.reason);
+                continue;
+              }
+              cleaned++;
+              items.push({
+                marker: entry.marker,
+                kind: entry.kind,
+                ownerRef: entry.ownerRef,
+                resourceId: null,
+                handlerVersion: entry.handlerVersion,
+                deploymentId: entry.deploymentId ?? null,
+                status: "cleaned",
+                action: "absent",
+              });
+              continue;
+            }
+            targetResource = outcome.resource;
+          } else {
+            targetResource = {
+              kind: entry.kind,
+              id: entry.resourceId,
+              ownerRef: entry.ownerRef,
+            };
+          }
+
+          if (
+            !targetResource.id ||
+            targetResource.kind !== entry.kind ||
+            targetResource.ownerRef !== entry.ownerRef
+          ) {
+            pushBlocked(entry, "RECONCILED_RESOURCE_MISMATCH");
+            continue;
+          }
+
+          await options.registry.cleanup(ctx, targetResource, {
+            handlerVersion: entry.handlerVersion,
+            meta: entry.meta,
+            verifyTimeoutMs: options.verifyTimeoutMs,
+            signal: effectiveSignal,
+          });
+
+          // 9. Re-confirm claim ownership atomically before purging journal
+          const purged = purgeJournalIfClaimed(
+            state,
+            rawRun,
+            claim.claimId,
+            entry.marker,
+            nowFn(),
+          );
+          if (!purged.ok) {
+            claimLost = true;
+            pushBlocked(entry, purged.reason);
+            continue;
+          }
           cleaned++;
           items.push({
             marker: entry.marker,
             kind: entry.kind,
             ownerRef: entry.ownerRef,
-            resourceId: null,
+            resourceId: targetResource.id,
             handlerVersion: entry.handlerVersion,
             deploymentId: entry.deploymentId ?? null,
             status: "cleaned",
-            action: "absent",
+            action: "deleted",
           });
-          continue;
+        } catch (err) {
+          failed++;
+          const reason =
+            err instanceof DiagnosticError
+              ? `${err.code}:${err.message}`
+              : err instanceof Error
+                ? err.message
+                : String(err);
+          items.push({
+            marker: entry.marker,
+            kind: entry.kind,
+            ownerRef: entry.ownerRef,
+            resourceId: entry.resourceId ?? null,
+            handlerVersion: entry.handlerVersion,
+            deploymentId: entry.deploymentId ?? null,
+            status: "failed",
+            action: "skipped",
+            reason,
+          });
         }
-        targetResource = outcome.resource;
-      } else {
-        targetResource = {
-          kind: entry.kind,
-          id: entry.resourceId,
-          ownerRef: entry.ownerRef,
-        };
       }
 
-      if (
-        !targetResource.id ||
-        targetResource.kind !== entry.kind ||
-        targetResource.ownerRef !== entry.ownerRef
-      ) {
-        recordBlocked("RECONCILED_RESOURCE_MISMATCH");
-        continue;
-      }
-
-      await options.registry.cleanup(ctx, targetResource, {
-        handlerVersion: entry.handlerVersion,
-        meta: entry.meta,
-        verifyTimeoutMs: options.verifyTimeoutMs,
-        signal: options.signal,
-      });
-      purgeJournal(state, entry.marker);
-      cleaned++;
-      items.push({
-        marker: entry.marker,
-        kind: entry.kind,
-        ownerRef: entry.ownerRef,
-        resourceId: targetResource.id,
-        handlerVersion: entry.handlerVersion,
-        deploymentId: entry.deploymentId ?? null,
-        status: "cleaned",
-        action: "deleted",
-      });
-    } catch (err) {
-      failed++;
-      const reason =
-        err instanceof DiagnosticError
-          ? `${err.code}:${err.message}`
-          : err instanceof Error
-            ? err.message
-            : String(err);
-      items.push({
-        marker: entry.marker,
-        kind: entry.kind,
-        ownerRef: entry.ownerRef,
-        resourceId: entry.resourceId ?? null,
-        handlerVersion: entry.handlerVersion,
-        deploymentId: entry.deploymentId ?? null,
-        status: "failed",
-        action: "skipped",
-        reason,
-      });
-    }
-  }
-
-  let releasedLocks = 0;
-  if (options.releaseResolvedRunLocks !== false) {
-    for (const rawRun of touchedRuns) {
-      const remaining = state.db
-        .prepare("SELECT COUNT(*) AS cnt FROM journal WHERE run=?")
-        .get(rawRun) as { cnt: number };
-      if (Number(remaining?.cnt ?? 1) === 0) {
-        try {
-          releasedLocks += unlockRun(state, rawRun, false).released;
-        } catch {
-          // ignore if locks already released or concurrent
+      // 10. Release locks for this run only while still holding valid exclusive recovery ownership
+      if (options.releaseResolvedRunLocks !== false && !claimLost) {
+        const unlocked = unlockRunIfClaimed(
+          state,
+          rawRun,
+          claim.claimId,
+          nowFn(),
+        );
+        if (unlocked.ok) {
+          releasedLocks += unlocked.released;
         }
+      }
+    } finally {
+      clearInterval(renewTimer);
+      try {
+        releaseRecoveryClaim(state, rawRun, claim.claimId);
+      } catch {
+        // ignore if DB already closed
       }
     }
   }

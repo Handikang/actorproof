@@ -1140,3 +1140,457 @@ test("recoverPendingJournal enforces target/deployment/version/identity/legacy g
     s.close();
   }
 });
+
+test("Review2 Issue 1: recovery blocks active runs, cleaning runs, abnormal heartbeats, concurrent recoverers, and expired reclaimers", async () => {
+  const { recoverPendingJournal } = await import("../core/recover.ts");
+  const {
+    claimRunForRecovery,
+    inspectRecoveryClaims,
+    unlockRun,
+  } = await import("../core/state.ts");
+
+  // --- 1a. Active run with matching deploymentId -> 0 reconcile, 0 cleanup, 0 unlock ---
+  {
+    const s = new State(":memory:");
+    try {
+      const runScope = scope();
+      const runKey = key(runScope);
+      const p = pool(s, accounts);
+      const leases = await p.acquire(runScope, approval.roles);
+      const owner = leases.author.accountRef;
+
+      s.db
+        .prepare("INSERT INTO journal VALUES(?,?,?,?,?)")
+        .run("m-active-1", runKey, "item", owner, "item-1");
+      s.db
+        .prepare(
+          "INSERT INTO journal_meta(marker, handler_version, deployment_id, depends_on, meta, created_at) VALUES(?,?,?,?,?,?)",
+        )
+        .run("m-active-1", "1.0.0", "dep-same", null, JSON.stringify({}), Date.now());
+
+      let resolveCalls = 0;
+      let reconcileCalls = 0;
+      let cleanupCalls = 0;
+      const reg = new ResourceRegistry<null>();
+      reg.register({
+        kind: "item",
+        version: "1.0.0",
+        async create() {
+          return { id: "item-1", data: {} };
+        },
+        async reconcile() {
+          reconcileCalls++;
+          return { status: "absent" };
+        },
+        async cleanup() {
+          cleanupCalls++;
+        },
+      });
+
+      const report = await recoverPendingJournal(s, {
+        target: runScope.target,
+        registry: reg,
+        expectedDeploymentId: "dep-same",
+        async resolveContext() {
+          resolveCalls++;
+          return { ok: true, ctx: null };
+        },
+      });
+      assert.equal(report.ok, false);
+      assert.equal(report.blocked, 1);
+      assert.equal(report.cleaned, 0);
+      assert.equal(report.releasedLocks, 0);
+      assert.equal(report.items[0].reason, "RUN_STILL_ACTIVE");
+      assert.equal(resolveCalls, 0);
+      assert.equal(reconcileCalls, 0);
+      assert.equal(cleanupCalls, 0);
+      assert.equal(inspectState(s).journal.length, 1);
+      assert.equal(inspectState(s).locks.length, 2);
+
+      // Abnormal future heartbeat also blocks safely and preserves journal
+      s.db
+        .prepare("UPDATE locks SET heartbeat=? WHERE run=?")
+        .run(Date.now() + 60_000, runKey);
+      const abnormal = await recoverPendingJournal(s, {
+        target: runScope.target,
+        registry: reg,
+        expectedDeploymentId: "dep-same",
+        async resolveContext() {
+          resolveCalls++;
+          return { ok: true, ctx: null };
+        },
+      });
+      assert.equal(abnormal.ok, false);
+      assert.ok(abnormal.items[0].reason?.startsWith("ABNORMAL_LOCK_HEARTBEAT"));
+      assert.equal(cleanupCalls, 0);
+
+      // Non-force unlockRun also refuses active run (even when journal is empty)
+      s.db.prepare("UPDATE locks SET heartbeat=? WHERE run=?").run(Date.now(), runKey);
+      s.db.prepare("DELETE FROM journal WHERE run=?").run(runKey);
+      assert.throws(() => unlockRun(s, runKey, false), /active run/i);
+    } finally {
+      s.close();
+    }
+  }
+
+  // --- 1b. Original run actively cleaning keeps renewing heartbeat; second process cannot take over ---
+  {
+    const s = new State(":memory:");
+    try {
+      let ownerCleanupCalls = 0;
+      let recoveryCleanupCalls = 0;
+      let recoveryReport: any = null;
+      const reg = new ResourceRegistry<null>();
+      reg.register({
+        kind: "item",
+        version: "1.0.0",
+        async create() {
+          return { id: "it-clean", data: {} };
+        },
+        async reconcile() {
+          return { status: "absent" };
+        },
+        async cleanup() {
+          recoveryCleanupCalls++;
+        },
+      });
+
+      const base = example();
+      const runScope = scope();
+      const res = await runner(s, 10_000, 5_000, undefined, 40).execute(
+        runScope,
+        pool(s, accounts),
+        {
+          ...base.adapter,
+          async open(_, lease, journal) {
+            return {
+              subject: lease.expectedSubject,
+              async submit() {
+                const m = await journal.reserve("item", lease.accountRef, {
+                  handlerVersion: "1.0.0",
+                  deploymentId: "dep-clean",
+                });
+                await journal.bind(m, {
+                  kind: "item",
+                  id: "it-clean",
+                  ownerRef: lease.accountRef,
+                });
+                return "it-clean";
+              },
+              approve() {},
+              read() {
+                return "approved";
+              },
+            };
+          },
+          async cleanup() {
+            ownerCleanupCalls++;
+            // Wait longer than staleHeartbeatMs (120ms) so this passes ONLY if cleanup keeps renewing heartbeat
+            await new Promise((r) => setTimeout(r, 220));
+            const lockStatuses = inspectState(s).locks.map((l) => l.status);
+            assert.ok(lockStatuses.every((st) => st === "cleaning"));
+            recoveryReport = await recoverPendingJournal(s, {
+              target: runScope.target,
+              registry: reg,
+              expectedDeploymentId: "dep-clean",
+              staleHeartbeatMs: 120,
+              async resolveContext() {
+                return { ok: true, ctx: null };
+              },
+            });
+          },
+        },
+        approval,
+      );
+
+      assert.equal(passed(res), true);
+      assert.equal(ownerCleanupCalls, 1);
+      assert.equal(recoveryCleanupCalls, 0);
+      assert.ok(recoveryReport);
+      assert.equal(recoveryReport.ok, false);
+      assert.equal(recoveryReport.cleaned, 0);
+      assert.equal(recoveryReport.releasedLocks, 0);
+      assert.equal(recoveryReport.items[0].reason, "RUN_CLEANING_IN_PROGRESS");
+    } finally {
+      s.close();
+    }
+  }
+
+  // --- 1c. Two concurrent recoverers on the same dead run: exactly one wins ---
+  {
+    const dir = mkdtempSync(join(tmpdir(), "matp-rec-race-"));
+    const dbPath = join(dir, "runs.db");
+    const s1 = new State(dbPath);
+    const s2 = new State(dbPath);
+    try {
+      const runScope = scope();
+      const runKey = key(runScope);
+      const p = pool(s1, accounts);
+      const leases = await p.acquire(runScope, approval.roles);
+      await p.release(runScope, Object.values(leases), "quarantine");
+      const owner = leases.author.accountRef;
+
+      s1.db
+        .prepare("INSERT INTO journal VALUES(?,?,?,?,?)")
+        .run("m-race-1", runKey, "item", owner, "item-race");
+      s1.db
+        .prepare(
+          "INSERT INTO journal_meta(marker, handler_version, deployment_id, depends_on, meta, created_at) VALUES(?,?,?,?,?,?)",
+        )
+        .run("m-race-1", "1.0.0", "dep-race", null, JSON.stringify({}), Date.now());
+
+      let releaseWinner!: () => void;
+      const winnerGate = new Promise<void>((r) => {
+        releaseWinner = r;
+      });
+      let winnerEntered!: () => void;
+      const winnerEnteredPromise = new Promise<void>((r) => {
+        winnerEntered = r;
+      });
+      let winnerDeletes = 0;
+      let loserDeletes = 0;
+
+      const reg1 = new ResourceRegistry<null>();
+      reg1.register({
+        kind: "item",
+        version: "1.0.0",
+        async create() {
+          return { id: "item-race", data: {} };
+        },
+        async reconcile() {
+          return { status: "absent" };
+        },
+        async cleanup() {
+          winnerDeletes++;
+          winnerEntered();
+          await winnerGate;
+        },
+      });
+      const reg2 = new ResourceRegistry<null>();
+      reg2.register({
+        kind: "item",
+        version: "1.0.0",
+        async create() {
+          return { id: "item-race", data: {} };
+        },
+        async reconcile() {
+          return { status: "absent" };
+        },
+        async cleanup() {
+          loserDeletes++;
+        },
+      });
+
+      const p1 = recoverPendingJournal(s1, {
+        target: runScope.target,
+        registry: reg1,
+        expectedDeploymentId: "dep-race",
+        recoveryOwner: "recoverer-1",
+        async resolveContext() {
+          return { ok: true, ctx: null };
+        },
+      });
+      await winnerEnteredPromise;
+
+      const r2 = await recoverPendingJournal(s2, {
+        target: runScope.target,
+        registry: reg2,
+        expectedDeploymentId: "dep-race",
+        recoveryOwner: "recoverer-2",
+        async resolveContext() {
+          return { ok: true, ctx: null };
+        },
+      });
+      releaseWinner();
+      const r1 = await p1;
+
+      assert.equal(r1.ok, true);
+      assert.equal(r1.cleaned, 1);
+      assert.equal(r1.releasedLocks, 2);
+      assert.equal(winnerDeletes, 1);
+
+      assert.equal(r2.ok, false);
+      assert.equal(r2.cleaned, 0);
+      assert.equal(r2.releasedLocks, 0);
+      assert.equal(loserDeletes, 0);
+      assert.equal(r2.items[0].reason, "RECOVERY_ALREADY_CLAIMED:recoverer-1");
+      assert.deepEqual(inspectState(s1), { locks: [], journal: [] });
+    } finally {
+      s1.close();
+      s2.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // --- 1d. Crashed/stalled recoverer's expired claim can be reclaimed; old recoverer cannot purge or unlock ---
+  {
+    const s = new State(":memory:");
+    try {
+      const runScope = scope();
+      const runKey = key(runScope);
+      const p = pool(s, accounts);
+      const leases = await p.acquire(runScope, approval.roles);
+      await p.release(runScope, Object.values(leases), "quarantine");
+      const owner = leases.author.accountRef;
+
+      s.db
+        .prepare("INSERT INTO journal VALUES(?,?,?,?,?)")
+        .run("m-exp-1", runKey, "item", owner, "item-exp");
+      s.db
+        .prepare(
+          "INSERT INTO journal_meta(marker, handler_version, deployment_id, depends_on, meta, created_at) VALUES(?,?,?,?,?,?)",
+        )
+        .run("m-exp-1", "1.0.0", "dep-exp", null, JSON.stringify({}), Date.now());
+
+      let fakeNow = 1_000_000;
+      let resumeOld!: () => void;
+      const oldPaused = new Promise<void>((r) => {
+        resumeOld = r;
+      });
+      let oldInCleanup!: () => void;
+      const oldInCleanupPromise = new Promise<void>((r) => {
+        oldInCleanup = r;
+      });
+
+      const oldReg = new ResourceRegistry<null>();
+      oldReg.register({
+        kind: "item",
+        version: "1.0.0",
+        async create() {
+          return { id: "item-exp", data: {} };
+        },
+        async reconcile() {
+          return { status: "absent" };
+        },
+        async cleanup() {
+          oldInCleanup();
+          await oldPaused;
+        },
+      });
+
+      const oldPromise = recoverPendingJournal(s, {
+        target: runScope.target,
+        registry: oldReg,
+        expectedDeploymentId: "dep-exp",
+        recoveryOwner: "old-recoverer",
+        claimLeaseMs: 1_000,
+        autoRenewClaim: false,
+        now: () => fakeNow,
+        async resolveContext() {
+          return { ok: true, ctx: null };
+        },
+      });
+      await oldInCleanupPromise;
+
+      // Advance clock beyond old claim TTL; new recoverer reclaims ownership cleanly
+      fakeNow += 2_000;
+      const newClaim = claimRunForRecovery(s, runKey, {
+        owner: "new-recoverer",
+        leaseMs: 5_000,
+        now: fakeNow,
+      });
+      assert.equal(newClaim.ok, true);
+
+      // Old recoverer wakes up and finishes cleanup -> MUST NOT purge journal, unlock run, or delete new claim
+      resumeOld();
+      const oldReport = await oldPromise;
+      assert.equal(oldReport.ok, false);
+      assert.equal(oldReport.cleaned, 0);
+      assert.equal(oldReport.releasedLocks, 0);
+      assert.equal(oldReport.items[0].reason, "RECOVERY_CLAIM_LOST");
+      assert.equal(inspectState(s).journal.length, 1);
+      assert.equal(inspectState(s).locks.length, 2);
+      const claims = inspectRecoveryClaims(s);
+      assert.equal(claims.length, 1);
+      assert.equal(claims[0].owner, "new-recoverer");
+    } finally {
+      s.close();
+    }
+  }
+});
+
+test("Review2 Issue 2: core recovery blocks missing current deploymentId for fingerprinted rows and honors require vs if-recorded policy", async () => {
+  const { recoverPendingJournal } = await import("../core/recover.ts");
+  const s = new State(":memory:");
+  try {
+    const runScope = scope();
+    const runKey = key(runScope);
+    const p = pool(s, accounts);
+    const leases = await p.acquire(runScope, approval.roles);
+    await p.release(runScope, Object.values(leases), "quarantine");
+    const owner = leases.author.accountRef;
+
+    let deleteCalls = 0;
+    const reg = new ResourceRegistry<null>();
+    reg.register({
+      kind: "item",
+      version: "1.0.0",
+      async create() {
+        return { id: "it-1", data: {} };
+      },
+      async reconcile() {
+        return { status: "absent" };
+      },
+      async cleanup() {
+        deleteCalls++;
+      },
+    });
+
+    // 1) Journal has deploymentId="old", caller omits expectedDeploymentId -> MUST block with 0 deletes
+    s.db
+      .prepare("INSERT INTO journal VALUES(?,?,?,?,?)")
+      .run("m-dep-old", runKey, "item", owner, "it-1");
+    s.db
+      .prepare(
+        "INSERT INTO journal_meta(marker, handler_version, deployment_id, depends_on, meta, created_at) VALUES(?,?,?,?,?,?)",
+      )
+      .run("m-dep-old", "1.0.0", "old", null, JSON.stringify({}), Date.now());
+
+    const missingCurrent = await recoverPendingJournal(s, {
+      target: runScope.target,
+      registry: reg,
+      async resolveContext() {
+        return { ok: true, ctx: null };
+      },
+    });
+    assert.equal(missingCurrent.ok, false);
+    assert.equal(missingCurrent.blocked, 1);
+    assert.equal(missingCurrent.cleaned, 0);
+    assert.equal(missingCurrent.items[0].reason, "MISSING_CURRENT_DEPLOYMENT_ID");
+    assert.equal(deleteCalls, 0);
+    assert.equal(inspectState(s).journal.length, 1);
+
+    // 2) Journal lacks deploymentId, but environment requires deployment fingerprint -> block
+    s.db
+      .prepare("UPDATE journal_meta SET deployment_id=NULL WHERE marker=?")
+      .run("m-dep-old");
+    const reqPolicy = await recoverPendingJournal(s, {
+      target: runScope.target,
+      registry: reg,
+      deploymentPolicy: "require",
+      expectedDeploymentId: "cur-1",
+      async resolveContext() {
+        return { ok: true, ctx: null };
+      },
+    });
+    assert.equal(reqPolicy.ok, false);
+    assert.equal(reqPolicy.items[0].reason, "MISSING_JOURNAL_DEPLOYMENT_ID");
+    assert.equal(deleteCalls, 0);
+
+    // 3) Neither journal nor standalone test environment has deploymentId (if-recorded) -> recovers cleanly
+    const standalone = await recoverPendingJournal(s, {
+      target: runScope.target,
+      registry: reg,
+      deploymentPolicy: "if-recorded",
+      async resolveContext() {
+        return { ok: true, ctx: null };
+      },
+    });
+    assert.equal(standalone.ok, true);
+    assert.equal(standalone.cleaned, 1);
+    assert.equal(standalone.releasedLocks, 2);
+    assert.equal(deleteCalls, 1);
+  } finally {
+    s.close();
+  }
+});
