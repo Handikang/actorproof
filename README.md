@@ -6,7 +6,11 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-**A zero-runtime-dependency, pluggable multi-actor E2E test runtime built for strict isolation, deterministic cleanup, and AI-driven self-verification.**
+**Multi-actor automated acceptance testing infrastructure for AI coding agents.**
+
+With actorproof, an AI coding agent can run a workflow under separate accounts, check who can see or change data, clean up tracked resources, and produce a traceable acceptance report.
+
+Try the [approval demo](ai/README.md) with `npm run ai:demo`. An employee submits a request, a reviewer approves it, and an unrelated user must not be able to read it.
 
 ---
 
@@ -14,14 +18,14 @@
 
 The first requirement-to-test workflow is available via `npm run ai:demo` or the dashboard's “一句话测试” page. It validates a structured plan, executes trusted in-memory approval actions, and reports assertion evidence and cleanup. Offline mode uses three explicitly labeled rule-based fixtures; model mode uses a configured Responses API for planning and evidence commentary. See [setup and scope](ai/README.md).
 
-Standard E2E frameworks (like bare Playwright) handle single-user browser clicks well, but break down when testing real-world multi-role systems or running unattended in AI coding loops:
+Unattended end-to-end tests across multiple roles need to handle four common problems:
 
 - **Account Contention & Session Bleed**: Concurrent runs steal each other's test accounts or leak cookies/storage across roles.
 - **Dirty Test Data on Failure/Timeout**: A failed `POST` or mid-test timeout leaves orphaned resources behind.
 - **Silent Frontend Errors**: UI tests pass button clicks while `console.error`, uncaught `pageerror`, or background `5xx` responses go unnoticed.
 - **Credential Exposure in Open-Source Repos**: Internal hosts, certificates, and business cases get tangled into the framework core.
 
-`actorproof` solves this with a minimal (~500-line) Node 24 native TypeScript core (`node:sqlite` + `node:test`) and a **pluggable architecture** that keeps private integrations completely out of your open-source repository.
+The core runs TypeScript on Node.js 24 using `node:sqlite` and `node:test`, with no runtime dependencies. Connect your application through a plugin for authentication and business scenarios. Use your own deployment scripts or environment adapter to prepare the test environment.
 
 ---
 
@@ -107,7 +111,7 @@ export const plugin: TestPlugin = {
 
 1. **Requirement -> Case**: An AI reads your spec/PRD and generates a concise scenario using `runScenario` or your project plugin.
 2. **Unattended Execution**: The AI runs `npm run run -- <plugin> --local` against a loopback/isolated environment.
-3. **Forensic Feedback**: If anything fails (assertion, `5xx`, `console.error`, or permission leak), the AI inspects `npm run failures` -> `.state/failures/<runId>/report.json` + screenshots, fixes the bug, and re-runs until `passed === true`.
+3. **Investigate and retest**: The agent runs `npm run state:failures`, inspects `.state/failures/<runId>/report.json` and any screenshots, then reruns the original checks after a fix.
 
 ---
 
