@@ -4,6 +4,7 @@ import type {
   Actors,
   Adapter,
   Journal,
+  JournalEntry,
   JournalReserveOptions,
   Lease,
   Pool,
@@ -65,8 +66,56 @@ type RawJournalRow = {
   kind: string;
   owner: string;
   resource: string | null;
+  handler_version?: string | null;
+  deployment_id?: string | null;
   depends_on?: string | null;
+  meta?: string | null;
+  created_at?: number | null;
 };
+
+function toJournalEntry(row: RawJournalRow): JournalEntry {
+  const handlerVersion =
+    typeof row.handler_version === "string" ? row.handler_version : null;
+  const deploymentId =
+    typeof row.deployment_id === "string" ? row.deployment_id : null;
+  let dependsOn: readonly string[] | undefined;
+  if (typeof row.depends_on === "string" && row.depends_on.trim()) {
+    try {
+      const parsed = JSON.parse(row.depends_on);
+      if (Array.isArray(parsed)) dependsOn = parsed.map(String);
+    } catch {
+      // ignore malformed depends_on
+    }
+  }
+  let meta: Readonly<Record<string, unknown>> | null = null;
+  if (typeof row.meta === "string" && row.meta.trim()) {
+    try {
+      const parsed = JSON.parse(row.meta);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        meta = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // ignore malformed meta
+    }
+  }
+  const createdAt =
+    typeof row.created_at === "number" ? row.created_at : null;
+  return {
+    marker: String(row.marker),
+    kind: String(row.kind),
+    ownerRef: String(row.owner),
+    resourceId:
+      row.resource === null || row.resource === undefined
+        ? null
+        : String(row.resource),
+    ...(handlerVersion !== null ? { handlerVersion } : {}),
+    ...(deploymentId !== null ? { deploymentId } : {}),
+    ...(dependsOn ? { dependsOn } : {}),
+    ...(meta ? { meta } : {}),
+    ...(createdAt !== null ? { createdAt } : {}),
+    legacy: createdAt === null && handlerVersion === null && meta === null,
+  };
+}
 
 /**
  * Orders journal rows so dependent resources are cleaned BEFORE the resources
@@ -229,11 +278,42 @@ export function runner(
           )
             throw Error("invalid binding");
         },
+        async updateMeta(marker, patch) {
+          signal.throwIfAborted();
+          if (!active || !owned.has(marker)) {
+            throw Error("invalid meta update");
+          }
+          const existingRow = db
+            .prepare("SELECT meta FROM journal_meta WHERE marker=?")
+            .get(marker) as { meta?: string | null } | undefined;
+          let current: Record<string, unknown> = {};
+          if (typeof existingRow?.meta === "string" && existingRow.meta.trim()) {
+            try {
+              const parsed = JSON.parse(existingRow.meta);
+              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                current = { ...(parsed as Record<string, unknown>) };
+              }
+            } catch {
+              // ignore malformed prior meta
+            }
+          }
+          const merged = { ...current, ...patch };
+          const metaJson = sanitizeJournalMeta(merged);
+          const updated = db
+            .prepare("UPDATE journal_meta SET meta=? WHERE marker=?")
+            .run(metaJson, marker);
+          if (!updated.changes) {
+            db.prepare(
+              "INSERT OR REPLACE INTO journal_meta(marker, handler_version, deployment_id, depends_on, meta, created_at) VALUES(?,NULL,NULL,NULL,?,?)",
+            ).run(marker, metaJson, Date.now());
+          }
+        },
       };
       const markers = () =>
         db
           .prepare(
-            `SELECT j.rowid, j.marker, j.run, j.kind, j.owner, j.resource, m.depends_on
+            `SELECT j.rowid, j.marker, j.run, j.kind, j.owner, j.resource,
+                    m.handler_version, m.deployment_id, m.depends_on, m.meta, m.created_at
              FROM journal j
              LEFT JOIN journal_meta m ON m.marker = j.marker
              WHERE j.run=?
@@ -300,10 +380,11 @@ export function runner(
           }
           try {
             const marker = String(row.marker);
+            const entry = toJournalEntry(row);
             let resourceToClean: Resource | null = null;
             if (row.resource === null) {
               const rawOutcome = await bounded(end.signal, () =>
-                adapter.reconcile(end, marker),
+                adapter.reconcile(end, marker, entry),
               );
               const outcome = normalizeReconcileOutcome(rawOutcome);
               if (outcome.status === "unknown") {
@@ -338,7 +419,7 @@ export function runner(
                 throw Error();
               const targetResource = resourceToClean;
               await bounded(end.signal, () =>
-                adapter.cleanup(end, targetResource),
+                adapter.cleanup(end, targetResource, entry),
               );
             }
             db.prepare("DELETE FROM journal WHERE marker=?").run(marker);

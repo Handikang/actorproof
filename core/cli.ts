@@ -18,8 +18,9 @@ const usage = `Usage:
   node core/cli.ts list [--json]
   node core/cli.ts init <plugin-name> [--force]
   node core/cli.ts profiles [--json]
-  node core/cli.ts run <plugin> [cases...] [--profile <name>] [--local] [--direct] [--keep-open] [--origin <url>] [--ui-origin <url>] [--api-prefix <prefix>] [--manifest <path>] [--expect-commit <sha>] [--doc-source <ref>] [--doc-snapshot <path>] [--doc-method <mcp|browser|xlsx|csv|local>] [--doc-total-rows <n>] [--doc-last-row <id>] [--doc-truncated] [--report-json <path>] [--report-md <path>]
+  node core/cli.ts run <plugin> [cases...] [--profile <name>] [--local] [--direct] [--keep-open] [--origin <url>] [--ui-origin <url>] [--api-prefix <prefix>] [--manifest <path>] [--expect-commit <sha>] [--doc-source <ref>] [--doc-snapshot <path>] [--doc-method <mcp|browser|xlsx|csv|local>] [--doc-total-rows <n>] [--doc-last-row <id>] [--doc-complete] [--doc-truncated] [--report-json <path>] [--report-md <path>]
   node core/cli.ts status [--db <path>] [--json]
+  node core/cli.ts recover <plugin> [--db <path>] [--run <runId|runKey>] [--local] [--direct] [--origin <url>] [--manifest <path>] [--json]
   node core/cli.ts unlock --run <runId|runKey> [--force] [--db <path>]
   node core/cli.ts purge --marker <marker> [--db <path>]
   node core/cli.ts failures [--dir <path>] [--limit <n>] [--json]`;
@@ -143,7 +144,7 @@ function formatTable(headers: readonly string[], rows: readonly (readonly string
 const [command, ...rest] = process.argv.slice(2);
 if (
   !command ||
-  !["list", "init", "profiles", "run", "status", "unlock", "purge", "failures"].includes(
+  !["list", "init", "profiles", "run", "recover", "status", "unlock", "purge", "failures"].includes(
     command,
   )
 ) {
@@ -175,6 +176,7 @@ if (
       "doc-method": { type: "string" },
       "doc-total-rows": { type: "string" },
       "doc-last-row": { type: "string" },
+      "doc-complete": { type: "boolean", default: false },
       "doc-truncated": { type: "boolean", default: false },
       "report-json": { type: "string" },
       "report-md": { type: "string" },
@@ -293,6 +295,7 @@ if (
             docSnapshot = loadDocSnapshot(values["doc-snapshot"]);
           } else if (
             values["doc-truncated"] ||
+            values["doc-complete"] ||
             values["doc-method"] ||
             values["doc-total-rows"] ||
             values["doc-last-row"]
@@ -300,14 +303,30 @@ if (
             const parsedTotal = values["doc-total-rows"]
               ? Number.parseInt(values["doc-total-rows"], 10)
               : undefined;
+            const method =
+              (values["doc-method"] as DocSnapshotMeta["method"]) ?? "unknown";
+            const trustedNonTruncatingMethod =
+              method === "browser" ||
+              method === "xlsx" ||
+              method === "csv" ||
+              method === "local";
+            const hasBounds =
+              parsedTotal !== undefined &&
+              Number.isFinite(parsedTotal) &&
+              Boolean(values["doc-last-row"]);
+            const truncated: DocSnapshotMeta["truncated"] = values["doc-truncated"]
+              ? true
+              : values["doc-complete"] || (trustedNonTruncatingMethod && hasBounds)
+                ? false
+                : "unknown";
             docSnapshot = {
               source: values["doc-source"] ?? "inline",
-              method: (values["doc-method"] as DocSnapshotMeta["method"]) ?? "unknown",
+              method,
               ...(parsedTotal !== undefined && Number.isFinite(parsedTotal)
                 ? { totalRows: parsedTotal }
                 : {}),
               ...(values["doc-last-row"] ? { lastRowId: values["doc-last-row"] } : {}),
-              truncated: values["doc-truncated"] ? true : false,
+              truncated,
               capturedAt: new Date().toISOString(),
             };
           }
@@ -359,6 +378,9 @@ if (
           } else {
             const startedAt = Date.now();
             ok = await target.run(runOptions);
+            if (docSnapshot && docSnapshot.truncated !== false) {
+              ok = false;
+            }
             if (wantReport) {
               const fallback = buildBatchReport({
                 plugin: target.name,
@@ -390,6 +412,63 @@ if (
       } finally {
         process.off("SIGINT", onSignal);
         process.off("SIGTERM", onSignal);
+      }
+    }
+  } else if (command === "recover") {
+    const [pluginName] = positionals;
+    if (!pluginName) {
+      console.error("Usage: node core/cli.ts recover <plugin> [--db <path>] [--run <runId|runKey>] [--local] [--direct] [--origin <url>] [--manifest <path>] [--json]");
+      process.exitCode = 2;
+    } else {
+      try {
+        const plugins = await discoverPlugins();
+        const target = findPlugin(plugins, pluginName);
+        if (!target) {
+          console.error(
+            `Plugin "${pluginName}" not found. Available: ${plugins.map((p) => p.name).join(", ") || "(none)"}`,
+          );
+          process.exitCode = 2;
+        } else if (!target.recover) {
+          console.error(`Plugin "${pluginName}" does not implement cross-process recovery.`);
+          process.exitCode = 2;
+        } else {
+          const config = loadConfig();
+          const { profile } = resolveProfile(config, values.profile);
+          const report = await target.recover({
+            dbPath: values.db,
+            runMatch: values.run,
+            local: values.local || values.headless || Boolean(profile.local),
+            direct: values.direct || Boolean(profile.direct),
+            origin: values.origin ?? profile.origin,
+            manifestPath: values.manifest,
+          });
+          if (values.json) {
+            console.log(JSON.stringify(report, null, 2));
+          } else {
+            console.log(
+              `Recovery (${target.name}): total=${report.total} cleaned=${report.cleaned} blocked=${report.blocked} failed=${report.failed} releasedLocks=${report.releasedLocks}`,
+            );
+            if (report.items.length) {
+              console.log(
+                formatTable(
+                  ["MARKER", "KIND", "VERSION", "STATUS", "ACTION", "REASON"],
+                  report.items.map((it) => [
+                    it.marker,
+                    it.kind,
+                    it.handlerVersion ?? "-",
+                    it.status,
+                    it.action ?? "-",
+                    it.reason ?? "-",
+                  ]),
+                ),
+              );
+            }
+          }
+          if (!report.ok) process.exitCode = 1;
+        }
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exitCode = 2;
       }
     }
   } else if (command === "failures") {

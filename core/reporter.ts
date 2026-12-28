@@ -387,11 +387,15 @@ export function buildBatchReport(input: {
   let blockedCount = 0;
   let cleanupPending = 0;
   let unmanagedWriteCases = 0;
+  let unauditedWriteCases = 0;
   const evidenceSet = new Set<EvidenceLevel>();
 
   for (const item of input.cases) {
     if (item.result.cleanup === "pending") cleanupPending++;
     if (item.unmanagedWrites?.length) unmanagedWriteCases++;
+    if (item.mode === "write" && item.cleanupAudit === "unaudited") {
+      unauditedWriteCases++;
+    }
     if (item.evidenceLevel) evidenceSet.add(item.evidenceLevel);
     if (item.passed) {
       passedCount++;
@@ -416,7 +420,7 @@ export function buildBatchReport(input: {
   const cleanupVerification: CleanupVerification =
     cleanupPending > 0
       ? "pending"
-      : unmanagedWriteCases > 0
+      : unmanagedWriteCases > 0 || unauditedWriteCases > 0
         ? "unverified"
         : "verified";
   const evidenceLevels = [...evidenceSet];
@@ -449,6 +453,7 @@ export function buildBatchReport(input: {
     cleanupVerification,
     ...(evidenceLevels.length ? { evidenceLevels } : {}),
     ...(unmanagedWriteCases > 0 ? { unmanagedWriteCases } : {}),
+    ...(unauditedWriteCases > 0 ? { unauditedWriteCases } : {}),
     ...(input.expectCommit ? { expectCommit: input.expectCommit } : {}),
     ...(input.manifest ? { manifest: input.manifest } : {}),
     ...(coverage ? { coverage } : {}),
@@ -512,11 +517,18 @@ export function renderBatchReportMarkdown(
               ? "部分通过 (PARTIAL)"
               : "阻塞 (BLOCKED)";
 
+  const unverifiedReasons: string[] = [];
+  if (report.unmanagedWriteCases) {
+    unverifiedReasons.push(`${report.unmanagedWriteCases} 条含未受控写入用例`);
+  }
+  if (report.unauditedWriteCases) {
+    unverifiedReasons.push(`${report.unauditedWriteCases} 条未完成清理核查写入用例`);
+  }
   const cleanupLabel =
     report.cleanupVerification === "pending"
       ? `待清理 (pending=${report.summary.cleanupPending})`
       : report.cleanupVerification === "unverified"
-        ? `未核验 (存在 ${report.unmanagedWriteCases ?? 0} 条含未受控写入用例)`
+        ? `未核验 (unverified；存在 ${unverifiedReasons.join("、") || "未核验写入"})`
         : "已核验 (verified)";
 
   lines.push(`# ${report.plugin} 多账号端到端测试报告`);
@@ -631,14 +643,49 @@ export function renderBatchReportMarkdown(
   );
   lines.push("|---|---|---|---|---|---|---|---|---|");
   for (const c of report.cases) {
-    const cleanupCell = c.unmanagedWrites?.length
-      ? `${c.result.cleanup} (未受控写入:${c.unmanagedWrites.length})`
+    const cleanupFlags: string[] = [];
+    if (c.unmanagedWrites?.length) {
+      cleanupFlags.push(`未受控写入:${c.unmanagedWrites.length}`);
+    }
+    if (c.mode === "write" && c.cleanupAudit === "unaudited") {
+      cleanupFlags.push("未核查清理范围");
+    }
+    const cleanupCell = cleanupFlags.length
+      ? `${c.result.cleanup} (${cleanupFlags.join("；")})`
       : c.result.cleanup;
     lines.push(
       `| \`${mdCell(c.id)}\` | ${mdCell(c.name)} | ${mdCell(c.mode)} | ${mdCell(c.roles?.join(","))} | ${mdCell(c.evidenceLevel)} | ${mdCell(outcomeBadge(c))} | ${mdCell(cleanupCell)} | ${c.durationMs} | ${mdCell(c.result.reason)} |`,
     );
   }
   lines.push("");
+
+  // Unmanaged or unaudited write details for strict verification transparency
+  const unverifiedCases = report.cases.filter(
+    (c) =>
+      Boolean(c.unmanagedWrites?.length) ||
+      (c.mode === "write" && c.cleanupAudit === "unaudited"),
+  );
+  if (unverifiedCases.length) {
+    lines.push("### 清理未核验明细 (unverified)");
+    lines.push("");
+    lines.push("| 用例 ID | 名称 | 类型 | 涉及资源与原因 |");
+    lines.push("|---|---|---|---|");
+    for (const c of unverifiedCases) {
+      if (c.unmanagedWrites?.length) {
+        for (const item of c.unmanagedWrites) {
+          lines.push(
+            `| \`${mdCell(c.id)}\` | ${mdCell(c.name)} | 未受控写入 | ${mdCell(item)} |`,
+          );
+        }
+      }
+      if (c.mode === "write" && c.cleanupAudit === "unaudited") {
+        lines.push(
+          `| \`${mdCell(c.id)}\` | ${mdCell(c.name)} | 未完成清理核查 | 该写入用例尚未声明 cleanupAudit=audited，默认保持未核验 |`,
+        );
+      }
+    }
+    lines.push("");
+  }
 
   // Step details if any case recorded steps
   const withSteps = report.cases.filter((c) => c.steps && c.steps.length > 0);

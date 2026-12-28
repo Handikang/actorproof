@@ -381,7 +381,7 @@ test("external coverage marks unexecuted subsequent refs as SKIPPED instead of F
   assert.ok(md.includes("已截断"));
   assert.ok(md.includes("ui-mock"));
 
-  // Unmanaged writes downgrade cleanupVerification to unverified and fail strict ok
+  // Unmanaged writes downgrade cleanupVerification to unverified, list concrete details in MD, and fail strict ok
   const unmanagedReport = buildBatchReport({
     plugin: "demo",
     startedAt: Date.now() - 10,
@@ -390,15 +390,47 @@ test("external coverage marks unexecuted subsequent refs as SKIPPED instead of F
         id: "AUTO-UNM",
         name: "unmanaged",
         mode: "write",
+        cleanupAudit: "audited",
         passed: true,
         durationMs: 10,
         result: { outcome: "passed", cleanup: "clean", runId: "r-3", attempt: 1 },
-        unmanagedWrites: ["POST /feedback"],
+        unmanagedWrites: ["POST /feedback (no delete endpoint)"],
+      },
+      {
+        id: "AUTO-UNAUD",
+        name: "legacy-write",
+        mode: "write",
+        cleanupAudit: "unaudited",
+        passed: true,
+        durationMs: 10,
+        result: { outcome: "passed", cleanup: "clean", runId: "r-4", attempt: 1 },
       },
     ],
   });
   assert.equal(unmanagedReport.cleanupVerification, "unverified");
+  assert.equal(unmanagedReport.unmanagedWriteCases, 1);
+  assert.equal(unmanagedReport.unauditedWriteCases, 1);
   assert.equal(unmanagedReport.ok, false);
+  const unmMd = renderBatchReportMarkdown(unmanagedReport);
+  assert.ok(unmMd.includes("unverified"));
+  assert.ok(unmMd.includes("POST /feedback (no delete endpoint)"));
+  assert.ok(unmMd.includes("AUTO-UNAUD"));
+
+  // CLI --doc-method mcp without --doc-complete must treat truncation as unknown and exit non-zero
+  assert.throws(() =>
+    execFileSync(
+      process.execPath,
+      [
+        resolve("core/cli.ts"),
+        "run",
+        "demo-saas",
+        "approve",
+        "--doc-method",
+        "mcp",
+      ],
+      { encoding: "utf8", stdio: "pipe" },
+    ),
+  );
 });
 
 test("verifyDeployManifest v2 blocks deploying/failed status, migration drift, and stale UI", () => {

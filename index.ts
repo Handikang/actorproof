@@ -7,6 +7,7 @@ export type {
   Adapter,
   BatchCaseReport,
   BatchRunReport,
+  CleanupAudit,
   CleanupVerification,
   DeployManifest,
   DeployMigrationDrift,
@@ -17,10 +18,15 @@ export type {
   ExternalCoverageStatus,
   ExternalCoverageSummary,
   Journal,
+  JournalEntry,
+  JournalRecoveryItem,
+  JournalRecoveryItemStatus,
+  JournalRecoveryReport,
   JournalReserveOptions,
   Lease,
   Need,
   PluginCaseSummary,
+  PluginRecoverOptions,
   PluginRunOptions,
   Pool,
   ReconcileOutcome,
@@ -81,6 +87,11 @@ export {
   type ResourceHandler,
   type ResourceReconcileInput,
 } from "./core/resources.ts";
+
+export {
+  recoverPendingJournal,
+  type RecoverJournalOptions,
+} from "./core/recover.ts";
 
 export {
   discoverCases,

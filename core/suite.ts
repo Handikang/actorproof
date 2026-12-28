@@ -46,7 +46,12 @@ export function createAdapter<A>(partial: PartialAdapter<A>): Adapter<A> {
     verifyTarget: partial.verifyTarget ?? (async () => {}),
     open: partial.open,
     subject: partial.subject,
-    reconcile: partial.reconcile ?? (async () => null),
+    reconcile:
+      partial.reconcile ??
+      (async () => ({
+        status: "unknown",
+        reason: "RECONCILE_NOT_IMPLEMENTED",
+      })),
     cleanup: partial.cleanup ?? (async () => {}),
     close: partial.close ?? (async () => {}),
   };
@@ -340,6 +345,7 @@ export function defineSuite<A>(config: DefineSuiteConfig<A>): TestSuite<A> {
         reportJsonPath: partialOptions.reportJsonPath,
         reportMdPath: partialOptions.reportMdPath,
         docSource: partialOptions.docSource,
+        docSnapshot: partialOptions.docSnapshot,
       };
       const selected = selectPluginCases(
         registered.map((r) => ({ id: r.summary.id, name: r.summary.name, entry: r })),
@@ -419,12 +425,16 @@ export function defineSuite<A>(config: DefineSuiteConfig<A>): TestSuite<A> {
           screenshots: item.result.screenshots,
           uiIssueCount: item.result.uiIssueCount,
           traceCount: item.result.traces?.length,
+          ...(item.result.unmanagedWrites?.length
+            ? { unmanagedWrites: item.result.unmanagedWrites }
+            : {}),
         }));
         return buildBatchReport({
           plugin: config.name,
           startedAt,
           cases,
           docSource: options.docSource,
+          docSnapshot: options.docSnapshot,
           expectCommit: options.expectCommit,
         });
       };

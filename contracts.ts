@@ -43,6 +43,18 @@ export type JournalReserveOptions = Readonly<{
   dependsOn?: readonly string[];
   meta?: Readonly<Record<string, unknown>>;
 }>;
+export type JournalEntry = Readonly<{
+  marker: string;
+  kind: string;
+  ownerRef: string;
+  resourceId?: string | null;
+  handlerVersion?: string | null;
+  deploymentId?: string | null;
+  dependsOn?: readonly string[];
+  meta?: Readonly<Record<string, unknown>> | null;
+  createdAt?: number | null;
+  legacy?: boolean;
+}>;
 export type Journal = {
   reserve(
     kind: string,
@@ -50,6 +62,10 @@ export type Journal = {
     options?: JournalReserveOptions,
   ): Promise<string>;
   bind(reservation: string, resource: Resource): Promise<void>;
+  updateMeta?(
+    reservation: string,
+    patch: Readonly<Record<string, unknown>>,
+  ): Promise<void>;
 };
 export type Adapter<A> = {
   verifyTarget(scope: Scope): Promise<void>;
@@ -58,8 +74,13 @@ export type Adapter<A> = {
   reconcile(
     scope: Scope,
     reservation: string,
+    entry?: JournalEntry,
   ): Promise<Resource | ReconcileOutcome | null>;
-  cleanup(scope: Scope, resource: Resource): Promise<void>;
+  cleanup(
+    scope: Scope,
+    resource: Resource,
+    entry?: JournalEntry,
+  ): Promise<void>;
   close(scope: Scope, actor: A): Promise<void>;
 };
 export type Scenario<R extends Roles, A> = {
@@ -106,6 +127,7 @@ export type EvidenceLevel =
   | "ui-mock"
   | "ui-viewport-emulated"
   | "mixed";
+export type CleanupAudit = "audited" | "unaudited";
 export type CleanupVerification = "verified" | "unverified" | "pending";
 export type DocSnapshotMeta = Readonly<{
   source: string;
@@ -226,6 +248,7 @@ export type BatchCaseReport = Readonly<{
   uiIssueCount?: number;
   traceCount?: number;
   unmanagedWrites?: readonly string[];
+  cleanupAudit?: CleanupAudit;
 }>;
 export type BatchRunReport = Readonly<{
   schemaVersion?: number;
@@ -241,6 +264,7 @@ export type BatchRunReport = Readonly<{
   cleanupVerification?: CleanupVerification;
   evidenceLevels?: readonly EvidenceLevel[];
   unmanagedWriteCases?: number;
+  unauditedWriteCases?: number;
   expectCommit?: string;
   manifest?: DeployManifest;
   coverage?: ExternalCoverageSummary;
@@ -254,10 +278,41 @@ export type BatchRunReport = Readonly<{
   }>;
   cases: readonly BatchCaseReport[];
 }>;
+export type JournalRecoveryItemStatus = "cleaned" | "blocked" | "failed";
+export type JournalRecoveryItem = Readonly<{
+  marker: string;
+  kind: string;
+  ownerRef: string;
+  resourceId: string | null;
+  handlerVersion?: string | null;
+  deploymentId?: string | null;
+  status: JournalRecoveryItemStatus;
+  action?: "absent" | "deleted" | "skipped";
+  reason?: string;
+}>;
+export type JournalRecoveryReport = Readonly<{
+  ok: boolean;
+  total: number;
+  cleaned: number;
+  blocked: number;
+  failed: number;
+  releasedLocks: number;
+  items: readonly JournalRecoveryItem[];
+}>;
+export type PluginRecoverOptions = Readonly<{
+  dbPath?: string;
+  runMatch?: string;
+  local?: boolean;
+  direct?: boolean;
+  origin?: string;
+  manifestPath?: string;
+  signal?: AbortSignal;
+}>;
 export type TestPlugin = {
   readonly name: string;
   readonly description: string;
   list(): readonly PluginCaseSummary[];
   run(options: PluginRunOptions): Promise<boolean>;
   runDetailed?(options: PluginRunOptions): Promise<BatchRunReport>;
+  recover?(options: PluginRecoverOptions): Promise<JournalRecoveryReport>;
 };

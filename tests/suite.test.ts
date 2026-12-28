@@ -132,7 +132,62 @@ test("defineSuite supports both single-actor and multi-actor cases with minimal 
     const plugin = suite.toPlugin();
     assert.equal(plugin.name, "sample-suite");
     assert.equal(await plugin.run({ cases: ["single-read"] }), true);
+
+    // docSnapshot truncation is enforced on defineSuite().toPlugin()
+    assert.equal(
+      await plugin.run({
+        cases: ["single-read"],
+        docSnapshot: { source: "doc:1", method: "mcp", truncated: true },
+      }),
+      false,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("defineSuite propagates recordUnmanagedWrite into BatchRunReport as unverified", async () => {
+  const suite = defineSuite<{ ref: string }>({
+    name: "unmanaged-suite",
+    description: "Verifies unmanaged write propagation",
+    setup() {
+      return {
+        target: {
+          project: "unmanaged",
+          environment: "test",
+          origin: "https://unmanaged.invalid",
+          mode: "write",
+        },
+        accounts: [{ ref: "u1", subject: "u1", capabilities: ["write"] }],
+        dbPath: ":memory:",
+        adapter: createAdapter({
+          async open(_s, lease) {
+            return { ref: lease.accountRef };
+          },
+          async subject(_s, actor) {
+            return actor.ref;
+          },
+        }),
+      };
+    },
+  }).single(
+    {
+      id: "U-1",
+      name: "write-unmanaged",
+      mode: "write",
+      capability: "write",
+      description: "declares an unmanaged write",
+    },
+    async (_actor, ctx) => {
+      ctx.evidence.recordUnmanagedWrite("POST /tickets (no cleanup API)");
+    },
+  );
+
+  const plugin = suite.toPlugin();
+  const detailed = await plugin.runDetailed!({ cases: ["U-1"] });
+  assert.equal(detailed.cleanupVerification, "unverified");
+  assert.equal(detailed.ok, false);
+  assert.deepEqual(detailed.cases[0].unmanagedWrites, [
+    "POST /tickets (no cleanup API)",
+  ]);
 });

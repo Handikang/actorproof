@@ -46,6 +46,7 @@ export type RunScenarioResult = Result & {
   traces?: readonly TraceEntry[];
   screenshots?: readonly string[];
   uiIssueCount?: number;
+  unmanagedWrites?: readonly string[];
 };
 
 /**
@@ -117,6 +118,7 @@ export async function runScenario<R extends Roles, A>(
 
     const steps = evidence.getSteps();
     const traces = evidence.getTraces();
+    const unmanagedWrites = evidence.getUnmanagedWrites();
     const uiIssueCount = Object.values(evidence.getUiIssues()).reduce(
       (sum, list) => sum + list.length,
       0,
@@ -138,6 +140,7 @@ export async function runScenario<R extends Roles, A>(
         ...(traces.length ? { traces } : {}),
         ...(screenshots.length ? { screenshots } : {}),
         ...(uiIssueCount ? { uiIssueCount } : {}),
+        ...(unmanagedWrites.length ? { unmanagedWrites } : {}),
       };
     }
     return {
@@ -145,6 +148,7 @@ export async function runScenario<R extends Roles, A>(
       ...(steps.length ? { steps } : {}),
       ...(traces.length ? { traces } : {}),
       ...(uiIssueCount ? { uiIssueCount } : {}),
+      ...(unmanagedWrites.length ? { unmanagedWrites } : {}),
     };
   } finally {
     state.close();

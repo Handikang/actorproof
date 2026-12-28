@@ -809,3 +809,334 @@ test("discoverCases sorts deterministically and rejects duplicate IDs", async ()
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("runner passes persisted JournalEntry metadata to reconcile and cleanup even when create throws before returning", async () => {
+  const s = new State(":memory:");
+  try {
+    const base = example();
+    let reconciledEntry: any = null;
+    let cleanedEntry: any = null;
+    let cleanedResource: any = null;
+
+    const res = await runner(s).execute(
+      scope(),
+      pool(s, accounts),
+      {
+        ...base.adapter,
+        async open(_, lease, journal) {
+          return {
+            subject: lease.expectedSubject,
+            async submit() {
+              await journal.reserve("widget", lease.accountRef, {
+                handlerVersion: "1.2.0",
+                deploymentId: "dep-xyz",
+                meta: { lookupKey: "wk-001", label: "beta" },
+              });
+              throw new DiagnosticError("RESP_LOST", "connection reset after commit");
+            },
+            approve() {},
+            read() {
+              return "approved";
+            },
+          };
+        },
+        async reconcile(_scope, _marker, entry) {
+          reconciledEntry = entry;
+          assert.equal(entry?.kind, "widget");
+          assert.equal(entry?.handlerVersion, "1.2.0");
+          assert.equal(entry?.deploymentId, "dep-xyz");
+          assert.equal((entry?.meta as any)?.lookupKey, "wk-001");
+          return {
+            status: "found",
+            resource: {
+              kind: entry!.kind,
+              id: "w-42",
+              ownerRef: entry!.ownerRef,
+            },
+          };
+        },
+        async cleanup(_scope, resource, entry) {
+          cleanedResource = resource;
+          cleanedEntry = entry;
+        },
+      },
+      approval,
+    );
+
+    assert.equal(res.outcome, "failed");
+    assert.equal(res.cleanup, "clean");
+    assert.ok(reconciledEntry);
+    assert.deepEqual(cleanedResource, {
+      kind: "widget",
+      id: "w-42",
+      ownerRef: reconciledEntry.ownerRef,
+    });
+    assert.equal((cleanedEntry?.meta as any)?.lookupKey, "wk-001");
+    assert.equal(inspectState(s).journal.length, 0);
+  } finally {
+    s.close();
+  }
+});
+
+test("createAdapter default reconcile returns unknown instead of silent absent", async () => {
+  const { createAdapter } = await import("../core/suite.ts");
+  const s = new State(":memory:");
+  try {
+    const adapter = createAdapter<{ subject: string; create(): Promise<void> }>({
+      async open(_scope, lease, journal) {
+        return {
+          subject: lease.expectedSubject,
+          async create() {
+            await journal.reserve("opaque", lease.accountRef);
+            throw new DiagnosticError("CREATE_BOOM", "failed mid-flight");
+          },
+        };
+      },
+      async subject(_scope, actor) {
+        return actor.subject;
+      },
+    });
+    const res = await runner(s).execute(
+      scope(),
+      pool(s, accounts),
+      adapter,
+      {
+        id: "default-reconcile-unknown",
+        mode: "write",
+        roles: { author: { capabilities: ["submit"] } },
+        async run({ author }) {
+          await author.create();
+        },
+      },
+    );
+    assert.equal(res.outcome, "failed");
+    assert.equal(res.cleanup, "pending");
+    assert.equal(inspectState(s).journal.length, 1);
+  } finally {
+    s.close();
+  }
+});
+
+test("ResourceRegistry resolves by kind + handlerVersion with explicit compatibleVersions and blocks incompatible upgrades", async () => {
+  const reg = new ResourceRegistry<{ cleaned: string[] }>();
+  reg.register({
+    kind: "doc",
+    version: "2.0.0",
+    compatibleVersions: ["1.0.0"],
+    async create() {
+      return { id: "d-2", data: {} };
+    },
+    async reconcile(_ctx, entry) {
+      return {
+        status: "found",
+        resource: { kind: "doc", id: "rec-" + entry.marker, ownerRef: entry.ownerRef },
+      };
+    },
+    async cleanup(ctx, resource) {
+      ctx.cleaned.push(`${resource.kind}:${resource.id}`);
+    },
+  });
+
+  const ctx = { cleaned: [] as string[] };
+  // Compatible v1.0.0 resolves to v2.0.0 handler
+  const okRec = await reg.reconcile(
+    ctx,
+    "doc",
+    { marker: "m1", ownerRef: "A" },
+    { handlerVersion: "1.0.0" },
+  );
+  assert.equal(okRec.status, "found");
+  await reg.cleanup(
+    ctx,
+    { kind: "doc", id: "d-1", ownerRef: "A" },
+    { handlerVersion: "1.0.0" },
+  );
+  assert.deepEqual(ctx.cleaned, ["doc:d-1"]);
+
+  // Incompatible v0.9.0 returns unknown on reconcile and throws INCOMPATIBLE_HANDLER_VERSION on cleanup without invoking handler
+  const badRec = await reg.reconcile(
+    ctx,
+    "doc",
+    { marker: "m2", ownerRef: "A" },
+    { handlerVersion: "0.9.0" },
+  );
+  assert.equal(badRec.status, "unknown");
+  assert.ok(badRec.reason?.includes("INCOMPATIBLE_HANDLER_VERSION"));
+
+  await assert.rejects(
+    reg.cleanup(
+      ctx,
+      { kind: "doc", id: "d-old", ownerRef: "A" },
+      { handlerVersion: "0.9.0" },
+    ),
+    (e: unknown) =>
+      e instanceof DiagnosticError && e.code === "INCOMPATIBLE_HANDLER_VERSION",
+  );
+  assert.deepEqual(ctx.cleaned, ["doc:d-1"]);
+});
+
+test("recoverPendingJournal enforces target/deployment/version/identity/legacy guards and recovers in dependency order", async () => {
+  const { recoverPendingJournal } = await import("../core/recover.ts");
+  const s = new State(":memory:");
+  try {
+    const runScope = scope();
+    const runKey = key(runScope);
+    const p = pool(s, accounts);
+    const leases = await p.acquire(runScope, approval.roles);
+    await p.release(runScope, Object.values(leases), "quarantine");
+
+    // Seed parent (bound), child (bound, dependsOn parent), and unbound item
+    const insJ = s.db.prepare("INSERT INTO journal VALUES(?,?,?,?,?)");
+    const insM = s.db.prepare(
+      "INSERT INTO journal_meta(marker, handler_version, deployment_id, depends_on, meta, created_at) VALUES(?,?,?,?,?,?)",
+    );
+    const owner = leases.author.accountRef;
+    insJ.run("m-parent", runKey, "parent", owner, "p-1");
+    insM.run("m-parent", "1.0.0", "dep-1", null, JSON.stringify({ ownerId: "u-1" }), Date.now());
+
+    insJ.run("m-child", runKey, "child", owner, "c-1");
+    insM.run(
+      "m-child",
+      "1.0.0",
+      "dep-1",
+      JSON.stringify(["m-parent"]),
+      JSON.stringify({ ownerId: "u-1" }),
+      Date.now(),
+    );
+
+    insJ.run("m-unbound", runKey, "child", owner, null);
+    insM.run(
+      "m-unbound",
+      "1.0.0",
+      "dep-1",
+      JSON.stringify(["m-parent"]),
+      JSON.stringify({ ownerId: "u-1", lookupKey: "lk-1" }),
+      Date.now(),
+    );
+
+    const cleanedOrder: string[] = [];
+    const buildReg = (childVersion: string, childCompat?: string[]) => {
+      const reg = new ResourceRegistry<{ ownerId: string }>();
+      reg.register({
+        kind: "parent",
+        version: "1.0.0",
+        async create() {
+          return { id: "p-1", data: {} };
+        },
+        async reconcile() {
+          return { status: "absent" };
+        },
+        async cleanup(_ctx, r) {
+          cleanedOrder.push(`${r.kind}:${r.id}`);
+        },
+      });
+      reg.register({
+        kind: "child",
+        version: childVersion,
+        compatibleVersions: childCompat,
+        async create() {
+          return { id: "c-1", data: {} };
+        },
+        async reconcile(_ctx, entry) {
+          if ((entry.meta as any)?.lookupKey === "lk-1") {
+            return {
+              status: "found",
+              resource: { kind: "child", id: "c-unb", ownerRef: entry.ownerRef },
+            };
+          }
+          return { status: "absent" };
+        },
+        async cleanup(_ctx, r) {
+          cleanedOrder.push(`${r.kind}:${r.id}`);
+        },
+      });
+      return reg;
+    };
+
+    // 1) Wrong environment -> blocked, 0 deletes
+    const wrongEnv = await recoverPendingJournal(s, {
+      target: { ...runScope.target, environment: "other-env" },
+      registry: buildReg("1.0.0"),
+      expectedDeploymentId: "dep-1",
+      async resolveContext() {
+        return { ok: true, ctx: { ownerId: "u-1" } };
+      },
+    });
+    assert.equal(wrongEnv.ok, false);
+    assert.equal(wrongEnv.blocked, 3);
+    assert.equal(cleanedOrder.length, 0);
+
+    // 2) Wrong deploymentId -> blocked, 0 deletes
+    const wrongDep = await recoverPendingJournal(s, {
+      target: runScope.target,
+      registry: buildReg("1.0.0"),
+      expectedDeploymentId: "dep-2",
+      async resolveContext() {
+        return { ok: true, ctx: { ownerId: "u-1" } };
+      },
+    });
+    assert.equal(wrongDep.ok, false);
+    assert.equal(wrongDep.blocked, 3);
+    assert.equal(cleanedOrder.length, 0);
+
+    // 3) Incompatible upgraded handler (3.0.0 without 1.0.0 compat) -> child rows blocked, 0 deletes on child
+    const badVer = await recoverPendingJournal(s, {
+      target: runScope.target,
+      registry: buildReg("3.0.0"),
+      expectedDeploymentId: "dep-1",
+      runMatch: "non-matching", // verify filter first
+      async resolveContext() {
+        return { ok: true, ctx: { ownerId: "u-1" } };
+      },
+    });
+    assert.equal(badVer.total, 0);
+
+    // 4) Identity mismatch -> blocked, 0 deletes
+    const badId = await recoverPendingJournal(s, {
+      target: runScope.target,
+      registry: buildReg("2.0.0", ["1.0.0"]),
+      expectedDeploymentId: "dep-1",
+      async resolveContext() {
+        return { ok: false, reason: "OWNER_IDENTITY_MISMATCH" };
+      },
+    });
+    assert.equal(badId.ok, false);
+    assert.equal(badId.blocked, 3);
+    assert.equal(cleanedOrder.length, 0);
+
+    // 5) Compatible upgrade (2.0.0 with compatibleVersions=["1.0.0"]) recovers all in dependency order & releases locks!
+    const okRec = await recoverPendingJournal(s, {
+      target: runScope.target,
+      registry: buildReg("2.0.0", ["1.0.0"]),
+      expectedDeploymentId: "dep-1",
+      async resolveContext() {
+        return { ok: true, ctx: { ownerId: "u-1" } };
+      },
+    });
+    assert.equal(okRec.ok, true);
+    assert.equal(okRec.cleaned, 3);
+    assert.equal(okRec.releasedLocks, 2);
+    assert.equal(
+      cleanedOrder.indexOf("parent:p-1"),
+      2,
+      `parent must be cleaned last, got: ${cleanedOrder.join(", ")}`,
+    );
+    assert.deepEqual(inspectState(s), { locks: [], journal: [] });
+
+    // 6) Legacy row without journal_meta -> blocked, 0 deletes
+    insJ.run("m-legacy", runKey, "parent", owner, "p-legacy");
+    const legRec = await recoverPendingJournal(s, {
+      target: runScope.target,
+      registry: buildReg("1.0.0"),
+      async resolveContext() {
+        return { ok: true, ctx: { ownerId: "u-1" } };
+      },
+    });
+    assert.equal(legRec.ok, false);
+    assert.equal(legRec.blocked, 1);
+    assert.equal(legRec.items[0].reason, "LEGACY_OR_MISSING_HANDLER_VERSION");
+    assert.equal(inspectState(s).journal.length, 1);
+  } finally {
+    s.close();
+  }
+});
