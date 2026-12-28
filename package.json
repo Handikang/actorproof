@@ -1,6 +1,6 @@
 {
   "name": "actorproof",
-  "version": "0.2.0",
+  "version": "1.1.0",
   "description": "Zero-dependency multi-actor E2E test runtime with transactional account pooling, two-phase cleanup, UI runtime guards, and AI-ready failure forensics",
   "license": "MIT",
   "type": "module",
