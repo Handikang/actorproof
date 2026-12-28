@@ -1,13 +1,14 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
-import type { DeployManifest } from "../contracts.ts";
+import type { DeployManifest, DocSnapshotMeta } from "../contracts.ts";
 import { loadConfig, resolveProfile } from "./config.ts";
 import { listFailures } from "./evidence.ts";
 import { discoverPlugins, findPlugin } from "./plugin.ts";
 import {
   buildBatchReport,
   loadDeployManifest,
+  loadDocSnapshot,
   verifyDeployManifest,
   writeBatchReports,
 } from "./reporter.ts";
@@ -17,7 +18,7 @@ const usage = `Usage:
   node core/cli.ts list [--json]
   node core/cli.ts init <plugin-name> [--force]
   node core/cli.ts profiles [--json]
-  node core/cli.ts run <plugin> [cases...] [--profile <name>] [--local] [--direct] [--keep-open] [--origin <url>] [--ui-origin <url>] [--api-prefix <prefix>] [--manifest <path>] [--expect-commit <sha>] [--doc-source <ref>] [--report-json <path>] [--report-md <path>]
+  node core/cli.ts run <plugin> [cases...] [--profile <name>] [--local] [--direct] [--keep-open] [--origin <url>] [--ui-origin <url>] [--api-prefix <prefix>] [--manifest <path>] [--expect-commit <sha>] [--doc-source <ref>] [--doc-snapshot <path>] [--doc-method <mcp|browser|xlsx|csv|local>] [--doc-total-rows <n>] [--doc-last-row <id>] [--doc-truncated] [--report-json <path>] [--report-md <path>]
   node core/cli.ts status [--db <path>] [--json]
   node core/cli.ts unlock --run <runId|runKey> [--force] [--db <path>]
   node core/cli.ts purge --marker <marker> [--db <path>]
@@ -170,6 +171,11 @@ if (
       manifest: { type: "string" },
       "expect-commit": { type: "string" },
       "doc-source": { type: "string" },
+      "doc-snapshot": { type: "string" },
+      "doc-method": { type: "string" },
+      "doc-total-rows": { type: "string" },
+      "doc-last-row": { type: "string" },
+      "doc-truncated": { type: "boolean", default: false },
       "report-json": { type: "string" },
       "report-md": { type: "string" },
     },
@@ -282,6 +288,30 @@ if (
           }
           verifyDeployManifest(manifest, values["expect-commit"]);
 
+          let docSnapshot: DocSnapshotMeta | undefined;
+          if (values["doc-snapshot"]) {
+            docSnapshot = loadDocSnapshot(values["doc-snapshot"]);
+          } else if (
+            values["doc-truncated"] ||
+            values["doc-method"] ||
+            values["doc-total-rows"] ||
+            values["doc-last-row"]
+          ) {
+            const parsedTotal = values["doc-total-rows"]
+              ? Number.parseInt(values["doc-total-rows"], 10)
+              : undefined;
+            docSnapshot = {
+              source: values["doc-source"] ?? "inline",
+              method: (values["doc-method"] as DocSnapshotMeta["method"]) ?? "unknown",
+              ...(parsedTotal !== undefined && Number.isFinite(parsedTotal)
+                ? { totalRows: parsedTotal }
+                : {}),
+              ...(values["doc-last-row"] ? { lastRowId: values["doc-last-row"] } : {}),
+              truncated: values["doc-truncated"] ? true : false,
+              capturedAt: new Date().toISOString(),
+            };
+          }
+
           const config = loadConfig();
           const { profile } = resolveProfile(config, values.profile);
           const runOptions = {
@@ -297,7 +327,8 @@ if (
             manifestPath: values.manifest,
             reportJsonPath: values["report-json"],
             reportMdPath: values["report-md"],
-            docSource: values["doc-source"],
+            docSource: values["doc-source"] ?? docSnapshot?.source,
+            docSnapshot,
           };
 
           const wantReport = Boolean(values["report-json"] || values["report-md"]);
@@ -309,6 +340,10 @@ if (
               ...(manifest && !detailed.manifest ? { manifest } : {}),
               ...(values["doc-source"] && !detailed.docSource
                 ? { docSource: values["doc-source"] }
+                : {}),
+              ...(docSnapshot && !detailed.docSnapshot ? { docSnapshot } : {}),
+              ...(docSnapshot && docSnapshot.truncated !== false
+                ? { coverageIncomplete: true, ok: false }
                 : {}),
               ...(values["expect-commit"] && !detailed.expectCommit
                 ? { expectCommit: values["expect-commit"] }
@@ -330,11 +365,13 @@ if (
                 startedAt,
                 cases: [],
                 docSource: values["doc-source"],
+                docSnapshot,
                 expectCommit: values["expect-commit"],
                 manifest,
               });
+              const finalOk = ok && !fallback.coverageIncomplete;
               const written = writeBatchReports(
-                { ...fallback, ok },
+                { ...fallback, ok: finalOk },
                 {
                   jsonPath: values["report-json"],
                   mdPath: values["report-md"],
@@ -342,6 +379,7 @@ if (
               );
               if (written.jsonPath) console.log(`Report JSON: ${written.jsonPath}`);
               if (written.mdPath) console.log(`Report MD:   ${written.mdPath}`);
+              ok = finalOk;
             }
           }
           if (!ok) process.exitCode = 1;
@@ -415,12 +453,14 @@ if (
           if (journal.length) {
             console.log(
               formatTable(
-                ["MARKER", "KIND", "OWNER", "RESOURCE", "RUN"],
+                ["MARKER", "KIND", "OWNER", "RESOURCE", "HANDLER", "STATE", "RUN"],
                 journal.map((j) => [
                   j.marker,
                   j.kind,
                   j.owner,
                   j.resource ?? "(unbound)",
+                  j.handlerVersion ?? "-",
+                  j.legacy ? "legacy-pending" : "pending",
                   j.run,
                 ]),
               ),

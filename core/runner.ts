@@ -4,8 +4,10 @@ import type {
   Actors,
   Adapter,
   Journal,
+  JournalReserveOptions,
   Lease,
   Pool,
+  ReconcileOutcome,
   Resource,
   Result,
   Roles,
@@ -23,6 +25,114 @@ export class DiagnosticError extends Error {
   }
 }
 export type ErrorHandler = (stage: string, error: unknown) => void;
+
+const SECRET_META_KEY =
+  /(token|password|passwd|secret|authorization|cookie|api[_-]?key)/i;
+
+function sanitizeJournalMeta(
+  meta?: Readonly<Record<string, unknown>>,
+): string | null {
+  if (!meta) return null;
+  const cleaned: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(meta)) {
+    if (SECRET_META_KEY.test(k)) {
+      throw new DiagnosticError(
+        "SENSITIVE_JOURNAL_META",
+        `Journal metadata key "${k}" must not store credentials`,
+      );
+    }
+    if (v !== undefined) cleaned[k] = v;
+  }
+  return Object.keys(cleaned).length ? JSON.stringify(cleaned) : null;
+}
+
+export function normalizeReconcileOutcome(
+  raw: Resource | ReconcileOutcome | null,
+): ReconcileOutcome {
+  if (raw === null || raw === undefined) {
+    return { status: "absent" };
+  }
+  if ("status" in raw) {
+    return raw;
+  }
+  return { status: "found", resource: raw };
+}
+
+type RawJournalRow = {
+  rowid: number;
+  marker: string;
+  run: string;
+  kind: string;
+  owner: string;
+  resource: string | null;
+  depends_on?: string | null;
+};
+
+/**
+ * Orders journal rows so dependent resources are cleaned BEFORE the resources
+ * they depend on, breaking ties in reverse creation order (LIFO).
+ */
+export function sortJournalForCleanup<
+  T extends { marker: string; depends_on?: string | null; rowid?: number },
+>(rows: readonly T[]): T[] {
+  if (rows.length <= 1) return [...rows];
+  const byMarker = new Map<string, T>();
+  const depsByMarker = new Map<string, string[]>();
+  const dependentsCount = new Map<string, number>();
+
+  for (const row of rows) {
+    byMarker.set(row.marker, row);
+    dependentsCount.set(row.marker, 0);
+  }
+  for (const row of rows) {
+    let deps: string[] = [];
+    if (typeof row.depends_on === "string" && row.depends_on.trim()) {
+      try {
+        const parsed = JSON.parse(row.depends_on);
+        if (Array.isArray(parsed)) {
+          deps = parsed
+            .map(String)
+            .filter((d) => d !== row.marker && byMarker.has(d));
+        }
+      } catch {
+        // ignore malformed depends_on
+      }
+    }
+    depsByMarker.set(row.marker, deps);
+    for (const dep of deps) {
+      dependentsCount.set(dep, (dependentsCount.get(dep) ?? 0) + 1);
+    }
+  }
+
+  // Kahn's algorithm: pick nodes with 0 dependents (clean dependents first),
+  // prioritizing highest rowid (most recently created) first.
+  const ready = rows
+    .filter((r) => (dependentsCount.get(r.marker) ?? 0) === 0)
+    .sort((a, b) => (b.rowid ?? 0) - (a.rowid ?? 0));
+  const out: T[] = [];
+  const emitted = new Set<string>();
+
+  while (ready.length) {
+    const current = ready.shift()!;
+    if (emitted.has(current.marker)) continue;
+    emitted.add(current.marker);
+    out.push(current);
+    for (const dep of depsByMarker.get(current.marker) ?? []) {
+      const nextCount = (dependentsCount.get(dep) ?? 1) - 1;
+      dependentsCount.set(dep, nextCount);
+      if (nextCount === 0 && !emitted.has(dep)) {
+        ready.push(byMarker.get(dep)!);
+        ready.sort((a, b) => (b.rowid ?? 0) - (a.rowid ?? 0));
+      }
+    }
+  }
+
+  // Fallback for cyclic graphs: append remaining rows in LIFO order
+  for (const row of [...rows].sort((a, b) => (b.rowid ?? 0) - (a.rowid ?? 0))) {
+    if (!emitted.has(row.marker)) out.push(row);
+  }
+  return out;
+}
 
 function bounded<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
   signal.throwIfAborted();
@@ -73,7 +183,7 @@ export function runner(
       let heartbeat: NodeJS.Timeout | undefined;
       const owned = new Set<string>();
       const journal: Journal = {
-        async reserve(kind, owner) {
+        async reserve(kind, owner, options?: JournalReserveOptions) {
           signal.throwIfAborted();
           if (
             !active ||
@@ -82,11 +192,25 @@ export function runner(
           )
             throw Error("invalid reservation");
           const marker = randomUUID();
+          const metaJson = sanitizeJournalMeta(options?.meta);
+          const dependsJson = options?.dependsOn?.length
+            ? JSON.stringify([...options.dependsOn])
+            : null;
           db.prepare("INSERT INTO journal VALUES(?,?,?,?,NULL)").run(
             marker,
             key(s),
             kind,
             owner,
+          );
+          db.prepare(
+            "INSERT OR REPLACE INTO journal_meta(marker, handler_version, deployment_id, depends_on, meta, created_at) VALUES(?,?,?,?,?,?)",
+          ).run(
+            marker,
+            options?.handlerVersion ?? null,
+            options?.deploymentId ?? null,
+            dependsJson,
+            metaJson,
+            Date.now(),
           );
           owned.add(marker);
           return marker;
@@ -108,8 +232,14 @@ export function runner(
       };
       const markers = () =>
         db
-          .prepare("SELECT * FROM journal WHERE run=? ORDER BY rowid DESC")
-          .all(key(s));
+          .prepare(
+            `SELECT j.rowid, j.marker, j.run, j.kind, j.owner, j.resource, m.depends_on
+             FROM journal j
+             LEFT JOIN journal_meta m ON m.marker = j.marker
+             WHERE j.run=?
+             ORDER BY j.rowid DESC`,
+          )
+          .all(key(s)) as RawJournalRow[];
       try {
         if (
           !Object.keys(scenario.roles).length ||
@@ -163,34 +293,56 @@ export function runner(
           quarantine = true;
         };
         if (interrupted && leases.length) pending();
-        for (const row of markers()) {
+        for (const row of sortJournalForCleanup(markers())) {
           if (!owned.has(String(row.marker))) {
             result.cleanup = "pending";
             continue;
           }
           try {
             const marker = String(row.marker);
-            const r: Resource | null =
-              row.resource === null
-                ? await bounded(end.signal, () =>
-                    adapter.reconcile(end, marker),
-                  )
-                : {
-                    id: String(row.resource),
-                    kind: String(row.kind),
-                    ownerRef: String(row.owner),
-                  };
-            if (r) {
+            let resourceToClean: Resource | null = null;
+            if (row.resource === null) {
+              const rawOutcome = await bounded(end.signal, () =>
+                adapter.reconcile(end, marker),
+              );
+              const outcome = normalizeReconcileOutcome(rawOutcome);
+              if (outcome.status === "unknown") {
+                onError?.(
+                  "cleanup",
+                  new DiagnosticError(
+                    "RECONCILE_UNKNOWN",
+                    outcome.reason ??
+                      `Unable to prove absence of reserved ${row.kind} (${marker})`,
+                  ),
+                );
+                pending();
+                continue;
+              }
+              if (outcome.status === "found") {
+                resourceToClean = outcome.resource;
+              }
+            } else {
+              resourceToClean = {
+                id: String(row.resource),
+                kind: String(row.kind),
+                ownerRef: String(row.owner),
+              };
+            }
+            if (resourceToClean) {
               if (
                 !owned.has(marker) ||
-                !r.id ||
-                r.ownerRef !== row.owner ||
-                r.kind !== row.kind
+                !resourceToClean.id ||
+                resourceToClean.ownerRef !== row.owner ||
+                resourceToClean.kind !== row.kind
               )
                 throw Error();
-              await bounded(end.signal, () => adapter.cleanup(end, r));
+              const targetResource = resourceToClean;
+              await bounded(end.signal, () =>
+                adapter.cleanup(end, targetResource),
+              );
             }
             db.prepare("DELETE FROM journal WHERE marker=?").run(marker);
+            db.prepare("DELETE FROM journal_meta WHERE marker=?").run(marker);
           } catch (err) {
             onError?.("cleanup", err);
             pending();

@@ -4,10 +4,23 @@ import { dirname, relative, resolve } from "node:path";
 import type {
   BatchCaseReport,
   BatchRunReport,
+  CleanupVerification,
   DeployManifest,
+  DocSnapshotMeta,
+  EvidenceLevel,
+  ExternalCoverageRow,
+  ExternalCoverageStatus,
+  ExternalCoverageSummary,
+  StepStatus,
 } from "../contracts.ts";
 import type { FailureReport } from "./evidence.ts";
 import { DiagnosticError } from "./runner.ts";
+
+export type VerifyManifestOptions = {
+  requireUiPc?: boolean;
+  requireUiMobile?: boolean;
+  allowDrift?: boolean;
+};
 
 export function loadDeployManifest(manifestPath: string): DeployManifest {
   const fullPath = resolve(manifestPath);
@@ -27,6 +40,41 @@ export function loadDeployManifest(manifestPath: string): DeployManifest {
   }
 }
 
+export function loadDocSnapshot(snapshotPath: string): DocSnapshotMeta {
+  const fullPath = resolve(snapshotPath);
+  if (!existsSync(fullPath)) {
+    throw new DiagnosticError(
+      "DOC_SNAPSHOT_NOT_FOUND",
+      `Document snapshot not found: ${fullPath}`,
+    );
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(fullPath, "utf8")) as Partial<DocSnapshotMeta>;
+    if (!parsed || typeof parsed !== "object" || typeof parsed.source !== "string") {
+      throw new Error("missing required field: source");
+    }
+    const truncated =
+      typeof parsed.truncated === "boolean" || parsed.truncated === "unknown"
+        ? parsed.truncated
+        : "unknown";
+    return {
+      source: parsed.source,
+      method: parsed.method ?? "unknown",
+      totalRows: parsed.totalRows,
+      lastRowId: parsed.lastRowId,
+      truncated,
+      note: parsed.note,
+      capturedAt: parsed.capturedAt,
+      sha256: parsed.sha256,
+    };
+  } catch (err) {
+    throw new DiagnosticError(
+      "DOC_SNAPSHOT_INVALID",
+      `Failed to parse document snapshot ${fullPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
 function commitMatches(actual: string | undefined, expected: string): boolean {
   if (!actual) return false;
   const a = actual.trim().toLowerCase();
@@ -38,7 +86,37 @@ function commitMatches(actual: string | undefined, expected: string): boolean {
 export function verifyDeployManifest(
   manifest: DeployManifest | undefined,
   expectCommit?: string,
+  options?: VerifyManifestOptions,
 ): void {
+  if (manifest?.status === "deploying" || manifest?.status === "failed") {
+    throw new DiagnosticError(
+      "DEPLOY_NOT_READY",
+      `Deploy manifest status is "${manifest.status}"; refusing to run against non-ready environment`,
+    );
+  }
+  if (manifest?.migrationDrift?.drifted && !options?.allowDrift) {
+    const detail = [
+      ...(manifest.migrationDrift.modified ?? []).map((f) => `modified:${f}`),
+      ...(manifest.migrationDrift.missing ?? []).map((f) => `missing:${f}`),
+    ].join(", ");
+    throw new DiagnosticError(
+      "DEPLOY_MIGRATION_DRIFT",
+      `Database migration drift detected in manifest${detail ? ` (${detail})` : ""}`,
+    );
+  }
+  if (options?.requireUiPc && manifest?.ui?.pcAction === "skipped-stale") {
+    throw new DiagnosticError(
+      "DEPLOY_STALE_UI_PC",
+      "Deployed PC UI is skipped-stale; rebuild or sync PC UI before running PC UI tests",
+    );
+  }
+  if (options?.requireUiMobile && manifest?.ui?.mobileAction === "skipped-stale") {
+    throw new DiagnosticError(
+      "DEPLOY_STALE_UI_MOBILE",
+      "Deployed Mobile UI is skipped-stale; rebuild or sync Mobile UI before running Mobile UI tests",
+    );
+  }
+
   if (!expectCommit?.trim()) return;
   if (!manifest) {
     throw new DiagnosticError(
@@ -64,6 +142,233 @@ export function verifyDeployManifest(
   }
 }
 
+function resolveStatusFromStepStates(
+  states: readonly StepStatus[],
+): ExternalCoverageStatus {
+  if (states.includes("failed")) return "FAILED";
+  const hasPassed = states.includes("passed");
+  const hasUnrun = states.includes("skipped") || states.includes("not_run");
+  if (hasPassed && hasUnrun) return "PARTIAL";
+  if (hasPassed) return "PASSED";
+  if (states.includes("skipped")) return "SKIPPED";
+  return "NOT_RUN";
+}
+
+function combineEvidenceLevels(
+  levels: readonly (EvidenceLevel | undefined)[],
+): EvidenceLevel | undefined {
+  const unique = [...new Set(levels.filter((x): x is EvidenceLevel => Boolean(x)))];
+  if (!unique.length) return undefined;
+  if (unique.length === 1) return unique[0];
+  return "mixed";
+}
+
+function combineCoverageStatuses(
+  statuses: readonly ExternalCoverageStatus[],
+): ExternalCoverageStatus {
+  if (statuses.includes("FAILED")) return "FAILED";
+  if (statuses.includes("PARTIAL")) return "PARTIAL";
+  const hasPassed = statuses.includes("PASSED");
+  const hasIncomplete = statuses.some(
+    (s) => s === "SKIPPED" || s === "NOT_RUN" || s === "BLOCKED",
+  );
+  if (hasPassed && hasIncomplete) return "PARTIAL";
+  if (hasPassed) return "PASSED";
+  if (statuses.includes("BLOCKED")) return "BLOCKED";
+  if (statuses.includes("SKIPPED")) return "SKIPPED";
+  return "NOT_RUN";
+}
+
+export function computeExternalCoverage(
+  cases: readonly BatchCaseReport[],
+  docSource?: string,
+): ExternalCoverageSummary | undefined {
+  type Agg = {
+    caseId: string;
+    source: string;
+    title: string;
+    priority: string;
+    autoCaseIds: string[];
+    statuses: ExternalCoverageStatus[];
+    cleanups: Array<BatchCaseReport["result"]["cleanup"]>;
+    evidenceLevels: Array<EvidenceLevel | undefined>;
+    evidences: string[];
+    notes: string[];
+  };
+  const byExtId = new Map<string, Agg>();
+
+  const touch = (
+    caseId: string,
+    defaults: { source: string; title: string; priority: string },
+  ): Agg => {
+    let agg = byExtId.get(caseId);
+    if (!agg) {
+      agg = {
+        caseId,
+        source: defaults.source,
+        title: defaults.title,
+        priority: defaults.priority,
+        autoCaseIds: [],
+        statuses: [],
+        cleanups: [],
+        evidenceLevels: [],
+        evidences: [],
+        notes: [],
+      };
+      byExtId.set(caseId, agg);
+    } else {
+      if (agg.priority === "-" && defaults.priority !== "-") {
+        agg.priority = defaults.priority;
+      }
+      if (!agg.title && defaults.title) {
+        agg.title = defaults.title;
+      }
+    }
+    return agg;
+  };
+
+  for (const c of cases) {
+    const steps = c.steps ?? [];
+    const stepStatesByExt = new Map<string, StepStatus[]>();
+    let anyStepHasExtRef = false;
+    for (const s of steps) {
+      for (const extId of s.externalCaseIds ?? []) {
+        anyStepHasExtRef = true;
+        const list = stepStatesByExt.get(extId) ?? [];
+        list.push(s.status);
+        stepStatesByExt.set(extId, list);
+      }
+    }
+    const hadStepFailure = steps.some((s) => s.status === "failed");
+    const seenInCase = new Set<string>();
+
+    const record = (
+      extId: string,
+      meta: { source: string; title: string; priority: string },
+      status: ExternalCoverageStatus,
+      note?: string,
+    ) => {
+      const agg = touch(extId, meta);
+      if (!agg.autoCaseIds.includes(c.id)) agg.autoCaseIds.push(c.id);
+      agg.statuses.push(status);
+      agg.cleanups.push(c.result.cleanup);
+      agg.evidenceLevels.push(c.evidenceLevel);
+      if (c.evidencePath && status === "FAILED" && !agg.evidences.includes(c.evidencePath)) {
+        agg.evidences.push(c.evidencePath);
+      }
+      if (note && !agg.notes.includes(note)) {
+        agg.notes.push(note);
+      }
+    };
+
+    for (const ref of c.externalRefs ?? []) {
+      seenInCase.add(ref.caseId);
+      const mappedStates = stepStatesByExt.get(ref.caseId);
+      let status: ExternalCoverageStatus;
+      let note: string | undefined;
+      if (mappedStates?.length) {
+        status = resolveStatusFromStepStates(mappedStates);
+      } else if (steps.length > 0 && anyStepHasExtRef) {
+        // Steps exist with explicit externalCaseIds, but this planned ref never executed.
+        if (c.result.outcome === "blocked") {
+          status = "BLOCKED";
+          note = "用例前置阻塞，未执行";
+        } else if (hadStepFailure) {
+          status = "SKIPPED";
+          note = "前序步骤失败，未执行";
+        } else {
+          status = "NOT_RUN";
+          note = "已声明但未执行对应检查步骤";
+        }
+      } else if (c.passed) {
+        status = "PASSED";
+      } else if (c.result.outcome === "blocked") {
+        status = "BLOCKED";
+      } else {
+        status = "FAILED";
+      }
+      record(
+        ref.caseId,
+        {
+          source: ref.source,
+          title: ref.title ?? c.description ?? c.name,
+          priority: ref.priority ?? "-",
+        },
+        status,
+        note,
+      );
+    }
+
+    for (const [extId, states] of stepStatesByExt.entries()) {
+      if (seenInCase.has(extId)) continue;
+      record(
+        extId,
+        {
+          source: docSource ?? "-",
+          title: c.description ?? c.name,
+          priority: "-",
+        },
+        resolveStatusFromStepStates(states),
+      );
+    }
+  }
+
+  if (!byExtId.size) return undefined;
+
+  const rows: ExternalCoverageRow[] = [];
+  let passed = 0;
+  let failed = 0;
+  let blocked = 0;
+  let skipped = 0;
+  let notRun = 0;
+  let partial = 0;
+
+  for (const agg of byExtId.values()) {
+    const status = combineCoverageStatuses(agg.statuses);
+    const cleanup = agg.cleanups.includes("pending") ? "pending" : "clean";
+    const evidenceLevel = combineEvidenceLevels(agg.evidenceLevels);
+    if (status === "PASSED") passed++;
+    else if (status === "FAILED") failed++;
+    else if (status === "BLOCKED") blocked++;
+    else if (status === "SKIPPED") skipped++;
+    else if (status === "NOT_RUN") notRun++;
+    else if (status === "PARTIAL") partial++;
+
+    rows.push({
+      caseId: agg.caseId,
+      source: agg.source,
+      title: agg.title,
+      priority: agg.priority,
+      autoCaseIds: agg.autoCaseIds,
+      status,
+      cleanup,
+      ...(evidenceLevel ? { evidenceLevel } : {}),
+      ...(agg.evidences.length ? { evidence: agg.evidences.join(", ") } : {}),
+      ...(agg.notes.length ? { note: agg.notes.join("; ") } : {}),
+    });
+  }
+
+  const total = rows.length;
+  const executed = passed + failed + partial;
+  const passRate =
+    executed > 0 ? Math.round((passed / executed) * 1000) / 10 : null;
+  const executedRate =
+    total > 0 ? Math.round((executed / total) * 1000) / 10 : null;
+
+  return {
+    total,
+    passed,
+    failed,
+    blocked,
+    skipped,
+    notRun,
+    partial,
+    passRate,
+    executedRate,
+    rows,
+  };
+}
+
 export function buildBatchReport(input: {
   batchId?: string;
   plugin: string;
@@ -71,6 +376,7 @@ export function buildBatchReport(input: {
   finishedAt?: number;
   cases: readonly BatchCaseReport[];
   docSource?: string;
+  docSnapshot?: DocSnapshotMeta;
   expectCommit?: string;
   manifest?: DeployManifest;
 }): BatchRunReport {
@@ -80,9 +386,13 @@ export function buildBatchReport(input: {
   let failedCount = 0;
   let blockedCount = 0;
   let cleanupPending = 0;
+  let unmanagedWriteCases = 0;
+  const evidenceSet = new Set<EvidenceLevel>();
 
   for (const item of input.cases) {
     if (item.result.cleanup === "pending") cleanupPending++;
+    if (item.unmanagedWrites?.length) unmanagedWriteCases++;
+    if (item.evidenceLevel) evidenceSet.add(item.evidenceLevel);
     if (item.passed) {
       passedCount++;
     } else if (item.result.outcome === "blocked") {
@@ -96,16 +406,52 @@ export function buildBatchReport(input: {
   const passRate =
     completed > 0 ? Math.round((passedCount / completed) * 1000) / 10 : null;
 
+  const coverage = computeExternalCoverage(
+    input.cases,
+    input.docSource ?? input.docSnapshot?.source,
+  );
+  const coverageIncomplete = Boolean(
+    input.docSnapshot && input.docSnapshot.truncated !== false,
+  );
+  const cleanupVerification: CleanupVerification =
+    cleanupPending > 0
+      ? "pending"
+      : unmanagedWriteCases > 0
+        ? "unverified"
+        : "verified";
+  const evidenceLevels = [...evidenceSet];
+
+  const allExternalCovered =
+    !coverage ||
+    (coverage.failed === 0 &&
+      coverage.blocked === 0 &&
+      coverage.skipped === 0 &&
+      coverage.notRun === 0 &&
+      coverage.partial === 0);
+
   return {
+    schemaVersion: 2,
     batchId: input.batchId ?? randomUUID(),
     plugin: input.plugin,
     startedAt: new Date(input.startedAt).toISOString(),
     finishedAt: new Date(finishedAt).toISOString(),
     durationMs: Math.max(0, finishedAt - input.startedAt),
-    ok: total > 0 && passedCount === total && cleanupPending === 0,
+    ok:
+      total > 0 &&
+      passedCount === total &&
+      cleanupPending === 0 &&
+      cleanupVerification === "verified" &&
+      !coverageIncomplete &&
+      allExternalCovered,
     ...(input.docSource ? { docSource: input.docSource } : {}),
+    ...(input.docSnapshot ? { docSnapshot: input.docSnapshot } : {}),
+    ...(coverageIncomplete ? { coverageIncomplete: true } : {}),
+    cleanupVerification,
+    ...(evidenceLevels.length ? { evidenceLevels } : {}),
+    ...(unmanagedWriteCases > 0 ? { unmanagedWriteCases } : {}),
     ...(input.expectCommit ? { expectCommit: input.expectCommit } : {}),
     ...(input.manifest ? { manifest: input.manifest } : {}),
+    ...(coverage ? { coverage } : {}),
     summary: {
       total,
       passed: passedCount,
@@ -119,10 +465,12 @@ export function buildBatchReport(input: {
 }
 
 function mdCell(text: string | undefined | null): string {
-  return String(text ?? "-")
-    .replace(/\|/g, "\\|")
-    .replace(/\r?\n/g, " ")
-    .trim() || "-";
+  return (
+    String(text ?? "-")
+      .replace(/\|/g, "\\|")
+      .replace(/\r?\n/g, " ")
+      .trim() || "-"
+  );
 }
 
 function outcomeBadge(item: BatchCaseReport): string {
@@ -149,22 +497,56 @@ export function renderBatchReportMarkdown(
   const lines: string[] = [];
   const overall = report.ok
     ? "通过 (PASSED)"
-    : report.summary.cleanupPending > 0
-      ? "未通过 - 存在未清理资源 (CLEANUP PENDING)"
-      : report.summary.failed > 0
-        ? "未通过 (FAILED)"
-        : "阻塞 (BLOCKED)";
+    : report.coverageIncomplete
+      ? "未通过 - 文档快照不完整/被截断 (COVERAGE INCOMPLETE)"
+      : report.summary.cleanupPending > 0
+        ? "未通过 - 存在未清理资源 (CLEANUP PENDING)"
+        : report.cleanupVerification === "unverified"
+          ? "未通过 - 存在未受控写入 (CLEANUP UNVERIFIED)"
+          : report.summary.failed > 0
+            ? "未通过 (FAILED)"
+            : report.coverage &&
+                (report.coverage.skipped > 0 ||
+                  report.coverage.notRun > 0 ||
+                  report.coverage.partial > 0)
+              ? "部分通过 (PARTIAL)"
+              : "阻塞 (BLOCKED)";
+
+  const cleanupLabel =
+    report.cleanupVerification === "pending"
+      ? `待清理 (pending=${report.summary.cleanupPending})`
+      : report.cleanupVerification === "unverified"
+        ? `未核验 (存在 ${report.unmanagedWriteCases ?? 0} 条含未受控写入用例)`
+        : "已核验 (verified)";
 
   lines.push(`# ${report.plugin} 多账号端到端测试报告`);
   lines.push("");
   lines.push(`- **整体结论**：${overall}`);
+  lines.push(`- **清理核验结论**：${cleanupLabel}`);
+  if (report.evidenceLevels?.length) {
+    lines.push(`- **验证等级**：\`${report.evidenceLevels.join(", ")}\``);
+  }
   lines.push(`- **批次编号**：\`${report.batchId}\``);
-  lines.push(`- **执行时间**：${report.startedAt} ~ ${report.finishedAt}（总耗时 ${report.durationMs} ms）`);
+  lines.push(
+    `- **执行时间**：${report.startedAt} ~ ${report.finishedAt}（总耗时 ${report.durationMs} ms）`,
+  );
   lines.push(
     `- **执行统计**：共 ${report.summary.total} 条｜通过 ${report.summary.passed}｜失败 ${report.summary.failed}｜阻塞 ${report.summary.blocked}｜清理未完成 ${report.summary.cleanupPending}｜通过率 ${report.summary.passRate === null ? "N/A" : `${report.summary.passRate}%`}`,
   );
   if (report.docSource) {
     lines.push(`- **用例来源**：\`${report.docSource}\``);
+  }
+  if (report.docSnapshot) {
+    const snap = report.docSnapshot;
+    const truncLabel =
+      snap.truncated === false
+        ? "完整（未截断）"
+        : snap.truncated === true
+          ? "⚠️ 已截断（覆盖不完整，禁止判全通过）"
+          : "⚠️ 未知（未确认完整性，禁止判全通过）";
+    lines.push(
+      `- **文档快照完整性**：${truncLabel}｜方式 \`${snap.method ?? "unknown"}\`${snap.totalRows !== undefined ? `｜总行数 ${snap.totalRows}` : ""}${snap.lastRowId ? `｜末行 ${snap.lastRowId}` : ""}${snap.note ? `｜${snap.note}` : ""}`,
+    );
   }
   if (report.expectCommit) {
     lines.push(`- **目标 Commit**：\`${report.expectCommit}\``);
@@ -177,12 +559,33 @@ export function renderBatchReportMarkdown(
     lines.push("");
     lines.push("| 项目 | 值 |");
     lines.push("|---|---|");
+    if (m.deploymentId) {
+      lines.push(`| 部署 ID / 状态 | \`${mdCell(m.deploymentId)}\` / \`${mdCell(m.status ?? "ready")}\` |`);
+    }
+    if (m.verificationLevel) {
+      lines.push(`| 验证级别 | \`${mdCell(m.verificationLevel)}\` |`);
+    }
     lines.push(`| 目标分支 | \`${mdCell(m.branch)}\` |`);
     lines.push(`| 部署 Commit | \`${mdCell(m.commitSha)}\` |`);
-    lines.push(`| JAR 来源与 Commit | \`${mdCell(m.jarAction)}\` / \`${mdCell(m.jarCommitSha)}\` |`);
+    lines.push(
+      `| JAR 来源与 Commit | \`${mdCell(m.jarAction)}\` / \`${mdCell(m.jarCommitSha)}\`${m.jarSourceVerified === false ? " (unverified)" : ""} |`,
+    );
     lines.push(`| JAR SHA-256 | \`${mdCell(m.jarSha256)}\` |`);
-    lines.push(`| 最新 SQL 迁移 | ${mdCell(m.latestMigration)}（增量 ${m.incrementalMigrationCount ?? 0} 条） |`);
-    lines.push(`| 入口地址 / 前端 | \`${mdCell(m.entryOrigin)}\` / \`${mdCell(m.ui?.pcOrigin)}\` |`);
+    const driftText = m.migrationDrift?.drifted
+      ? `⚠️ 漂移 (modified=${m.migrationDrift.modified?.length ?? 0}, missing=${m.migrationDrift.missing?.length ?? 0})`
+      : "无漂移";
+    lines.push(
+      `| 最新 SQL 迁移 | ${mdCell(m.latestMigration)}（增量 ${m.incrementalMigrationCount ?? 0} 条｜${driftText}） |`,
+    );
+    const uiParts = [
+      m.ui?.pcOrigin ? `PC=${m.ui.pcOrigin}${m.ui.pcAction ? ` (${m.ui.pcAction})` : ""}` : null,
+      m.ui?.mobileOrigin
+        ? `Mobile=${m.ui.mobileOrigin}${m.ui.mobileAction ? ` (${m.ui.mobileAction})` : ""}`
+        : null,
+    ].filter(Boolean);
+    lines.push(
+      `| 入口地址 / 前端 | \`${mdCell(m.entryOrigin)}\` / \`${mdCell(uiParts.length ? uiParts.join(", ") : m.ui?.pcOrigin)}\` |`,
+    );
     if (m.features && Object.keys(m.features).length) {
       const featureText = Object.entries(m.features)
         .map(([k, v]) => `${k}=${v ? "on" : "off"}`)
@@ -193,81 +596,46 @@ export function renderBatchReportMarkdown(
     lines.push("");
   }
 
-  // External test case mapping (e.g. spreadsheet / tracker case IDs)
-  type ExternalRow = {
-    caseId: string;
-    source: string;
-    title: string;
-    priority: string;
-    autoCaseId: string;
-    status: string;
-    cleanup: string;
-    evidence: string;
-  };
-  const externalRows: ExternalRow[] = [];
-  for (const c of report.cases) {
-    const stepByExt = new Map<string, "passed" | "failed" | "skipped">();
-    for (const s of c.steps ?? []) {
-      for (const extId of s.externalCaseIds ?? []) {
-        const prev = stepByExt.get(extId);
-        if (s.status === "failed" || !prev) {
-          stepByExt.set(extId, s.status);
-        }
-      }
-    }
-    const seen = new Set<string>();
-    for (const ref of c.externalRefs ?? []) {
-      seen.add(ref.caseId);
-      const stepState = stepByExt.get(ref.caseId);
-      const status = stepState
-        ? stepState.toUpperCase()
-        : outcomeBadge(c);
-      externalRows.push({
-        caseId: ref.caseId,
-        source: ref.source,
-        title: ref.title ?? c.description ?? c.name,
-        priority: ref.priority ?? "-",
-        autoCaseId: c.id,
-        status,
-        cleanup: c.result.cleanup,
-        evidence: c.evidencePath ? `\`${c.evidencePath}\`` : "-",
-      });
-    }
-    for (const [extId, stepState] of stepByExt.entries()) {
-      if (seen.has(extId)) continue;
-      externalRows.push({
-        caseId: extId,
-        source: report.docSource ?? "-",
-        title: c.description ?? c.name,
-        priority: "-",
-        autoCaseId: c.id,
-        status: stepState.toUpperCase(),
-        cleanup: c.result.cleanup,
-        evidence: c.evidencePath ? `\`${c.evidencePath}\`` : "-",
-      });
-    }
-  }
+  const coverage =
+    report.coverage ??
+    computeExternalCoverage(report.cases, report.docSource ?? report.docSnapshot?.source);
+  const hasCoverage = Boolean(coverage && coverage.rows.length > 0);
 
-  if (externalRows.length) {
+  if (hasCoverage && coverage) {
     lines.push("## 2. 文档测试用例覆盖矩阵");
     lines.push("");
-    lines.push("| 文档用例号 | 优先级 | 用例标题 | 关联自动化用例 | 结论 | 清理状态 | 证据 |");
-    lines.push("|---|---|---|---|---|---|---|");
-    for (const r of externalRows) {
+    lines.push(
+      `> 文档项统计：共 ${coverage.total} 项｜通过 ${coverage.passed}｜失败 ${coverage.failed}｜部分通过 ${coverage.partial}｜跳过 ${coverage.skipped}｜未执行 ${coverage.notRun}｜阻塞 ${coverage.blocked}｜执行覆盖率 ${coverage.executedRate === null ? "N/A" : `${coverage.executedRate}%`}｜已执行通过率 ${coverage.passRate === null ? "N/A" : `${coverage.passRate}%`}`,
+    );
+    lines.push("");
+    lines.push(
+      "| 文档用例号 | 优先级 | 用例标题 | 关联自动化用例 | 验证等级 | 结论 | 清理状态 | 证据 / 说明 |",
+    );
+    lines.push("|---|---|---|---|---|---|---|---|");
+    for (const r of coverage.rows) {
+      const evParts = [
+        r.evidence ? `\`${r.evidence}\`` : null,
+        r.note ? mdCell(r.note) : null,
+      ].filter(Boolean);
       lines.push(
-        `| ${mdCell(r.caseId)} | ${mdCell(r.priority)} | ${mdCell(r.title)} | \`${mdCell(r.autoCaseId)}\` | ${mdCell(r.status)} | ${mdCell(r.cleanup)} | ${r.evidence} |`,
+        `| ${mdCell(r.caseId)} | ${mdCell(r.priority)} | ${mdCell(r.title)} | \`${mdCell(r.autoCaseIds.join(", "))}\` | ${mdCell(r.evidenceLevel)} | ${mdCell(r.status)} | ${mdCell(r.cleanup)} | ${evParts.length ? evParts.join("；") : "-"} |`,
       );
     }
     lines.push("");
   }
 
-  lines.push(`## ${externalRows.length ? "3" : "2"}. 自动化用例执行明细`);
+  lines.push(`## ${hasCoverage ? "3" : "2"}. 自动化用例执行明细`);
   lines.push("");
-  lines.push("| 用例 ID | 名称 | 模式 | 角色 | 结论 | 清理 | 耗时(ms) | 失败/阻塞原因 |");
-  lines.push("|---|---|---|---|---|---|---|---|");
+  lines.push(
+    "| 用例 ID | 名称 | 模式 | 角色 | 验证等级 | 结论 | 清理 | 耗时(ms) | 失败/阻塞原因 |",
+  );
+  lines.push("|---|---|---|---|---|---|---|---|---|");
   for (const c of report.cases) {
+    const cleanupCell = c.unmanagedWrites?.length
+      ? `${c.result.cleanup} (未受控写入:${c.unmanagedWrites.length})`
+      : c.result.cleanup;
     lines.push(
-      `| \`${mdCell(c.id)}\` | ${mdCell(c.name)} | ${mdCell(c.mode)} | ${mdCell(c.roles?.join(","))} | ${mdCell(outcomeBadge(c))} | ${mdCell(c.result.cleanup)} | ${c.durationMs} | ${mdCell(c.result.reason)} |`,
+      `| \`${mdCell(c.id)}\` | ${mdCell(c.name)} | ${mdCell(c.mode)} | ${mdCell(c.roles?.join(","))} | ${mdCell(c.evidenceLevel)} | ${mdCell(outcomeBadge(c))} | ${mdCell(cleanupCell)} | ${c.durationMs} | ${mdCell(c.result.reason)} |`,
     );
   }
   lines.push("");
@@ -294,7 +662,7 @@ export function renderBatchReportMarkdown(
   // Failures / Blocked forensics section
   const nonPassed = report.cases.filter((c) => !c.passed);
   if (nonPassed.length) {
-    lines.push(`## ${externalRows.length ? "4" : "3"}. 失败与阻塞取证详情`);
+    lines.push(`## ${hasCoverage ? "4" : "3"}. 失败与阻塞取证详情`);
     lines.push("");
     for (const c of nonPassed) {
       lines.push(`### ${c.id} (${c.name}) — ${outcomeBadge(c)}`);

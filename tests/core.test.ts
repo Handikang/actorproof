@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -12,7 +12,14 @@ import {
   purgeJournal,
   unlockRun,
 } from "../core/state.ts";
-import { DiagnosticError, runner, passed } from "../core/runner.ts";
+import {
+  DiagnosticError,
+  passed,
+  runner,
+  sortJournalForCleanup,
+} from "../core/runner.ts";
+import { ResourceRegistry } from "../core/resources.ts";
+import { discoverCases } from "../core/cases.ts";
 import { runScenario } from "../core/kit.ts";
 import {
   EvidenceCollector,
@@ -599,6 +606,205 @@ test("runScenario invokes captureScreenshots on failure and records paths in rep
     const parsed = JSON.parse(readFileSync(res.evidencePath!, "utf8"));
     assert.equal(parsed.screenshots.length, 1);
     assert.ok(parsed.screenshots[0].endsWith("ui-author.png"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("three-state reconcile unknown keeps journal pending and quarantines leases", async () => {
+  const s = new State(":memory:");
+  try {
+    const base = example();
+    const res = await runner(s).execute(
+      scope(),
+      pool(s, accounts),
+      {
+        ...base.adapter,
+        async open(_, lease, journal) {
+          return {
+            subject: lease.expectedSubject,
+            async submit() {
+              await journal.reserve("item", lease.accountRef, {
+                handlerVersion: "2.0.0",
+                deploymentId: "dep-1",
+                meta: { label: "mystery" },
+              });
+              throw new DiagnosticError("NET_LOST", "response dropped");
+            },
+            approve() {},
+            read() {
+              return "approved";
+            },
+          };
+        },
+        async reconcile() {
+          return { status: "unknown", reason: "BACKEND_UNREACHABLE" };
+        },
+      },
+      approval,
+    );
+    assert.equal(res.outcome, "failed");
+    assert.equal(res.cleanup, "pending");
+    assert.equal(passed(res), false);
+
+    const st = inspectState(s);
+    assert.equal(st.journal.length, 1);
+    assert.equal(st.journal[0].handlerVersion, "2.0.0");
+    assert.equal(st.journal[0].deploymentId, "dep-1");
+    assert.equal(st.journal[0].legacy, false);
+    assert.equal((st.journal[0].meta as any)?.label, "mystery");
+    assert.ok(st.locks.every((l) => l.status === "quarantine"));
+  } finally {
+    s.close();
+  }
+});
+
+test("journal cleanup respects reverse dependency order and rejects sensitive meta keys", async () => {
+  const order = sortJournalForCleanup([
+    { rowid: 1, marker: "parent", depends_on: null },
+    { rowid: 2, marker: "independent", depends_on: null },
+    { rowid: 3, marker: "child", depends_on: JSON.stringify(["parent"]) },
+  ]);
+  assert.ok(
+    order.findIndex((x) => x.marker === "child") <
+      order.findIndex((x) => x.marker === "parent"),
+  );
+
+  const s = new State(":memory:");
+  try {
+    const cleaned: string[] = [];
+    const base = example();
+    const res = await runner(s).execute(
+      scope(),
+      pool(s, accounts),
+      {
+        ...base.adapter,
+        async open(_, lease, journal) {
+          return {
+            subject: lease.expectedSubject,
+            async submit() {
+              await assert.rejects(
+                journal.reserve("item", lease.accountRef, {
+                  meta: { accessToken: "secret" },
+                }),
+                (e: unknown) =>
+                  e instanceof DiagnosticError &&
+                  e.code === "SENSITIVE_JOURNAL_META",
+              );
+              const parentM = await journal.reserve("parent", lease.accountRef);
+              await journal.bind(parentM, {
+                kind: "parent",
+                id: "p1",
+                ownerRef: lease.accountRef,
+              });
+              const childM = await journal.reserve("child", lease.accountRef, {
+                dependsOn: [parentM],
+              });
+              await journal.bind(childM, {
+                kind: "child",
+                id: "c1",
+                ownerRef: lease.accountRef,
+              });
+              return "c1";
+            },
+            approve() {},
+            read() {
+              return "approved";
+            },
+          };
+        },
+        async cleanup(_, r) {
+          cleaned.push(`${r.kind}:${r.id}`);
+        },
+      },
+      approval,
+    );
+    assert.equal(passed(res), true);
+    assert.deepEqual(cleaned, ["child:c1", "parent:p1"]);
+  } finally {
+    s.close();
+  }
+});
+
+test("ResourceRegistry polls verifyAbsent for async delete and fails when resource persists", async () => {
+  const reg = new ResourceRegistry<null>();
+  let polls = 0;
+  let present = true;
+  reg.register({
+    kind: "async-item",
+    version: "1.0.0",
+    async create() {
+      return { id: "a1", data: { ok: true } };
+    },
+    async reconcile() {
+      return { status: "absent" };
+    },
+    async cleanup() {
+      present = true;
+    },
+    async verifyAbsent() {
+      polls += 1;
+      if (polls >= 2) present = false;
+      return !present;
+    },
+  });
+
+  await reg.cleanup(null, { kind: "async-item", id: "a1", ownerRef: "A" }, {
+    verifyTimeoutMs: 1500,
+  });
+  assert.ok(polls >= 2);
+
+  reg.register({
+    kind: "stuck-item",
+    version: "1.0.0",
+    async create() {
+      return { id: "s1", data: {} };
+    },
+    async reconcile() {
+      return { status: "absent" };
+    },
+    async cleanup() {},
+    async verifyAbsent() {
+      return false;
+    },
+  });
+  await assert.rejects(
+    reg.cleanup(null, { kind: "stuck-item", id: "s1", ownerRef: "A" }, {
+      verifyTimeoutMs: 120,
+    }),
+    (e: unknown) =>
+      e instanceof DiagnosticError && e.code === "RESOURCE_STILL_PRESENT",
+  );
+});
+
+test("discoverCases sorts deterministically and rejects duplicate IDs", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "matp-discover-"));
+  try {
+    writeFileSync(
+      join(dir, "b.ts"),
+      `export const cases = [{ id: "C-2", name: "two" }];`,
+    );
+    writeFileSync(
+      join(dir, "a.ts"),
+      `export const cases = [{ id: "C-1", name: "one" }];`,
+    );
+    const isC = (v: unknown): v is { id: string; name: string } =>
+      Boolean(v && typeof v === "object" && typeof (v as any).id === "string");
+    const found = await discoverCases(dir, isC);
+    assert.deepEqual(
+      found.map((c) => c.id),
+      ["C-1", "C-2"],
+    );
+
+    writeFileSync(
+      join(dir, "c.ts"),
+      `export const cases = [{ id: "C-1", name: "dup" }];`,
+    );
+    await assert.rejects(
+      discoverCases(dir, isC, { strictDuplicates: true }),
+      (e: unknown) =>
+        e instanceof DiagnosticError && e.code === "DUPLICATE_CASE_ID",
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -24,6 +24,12 @@ export type JournalRow = {
   kind: string;
   owner: string;
   resource: string | null;
+  handlerVersion?: string | null;
+  deploymentId?: string | null;
+  dependsOn?: readonly string[];
+  meta?: Readonly<Record<string, unknown>> | null;
+  createdAt?: number | null;
+  legacy?: boolean;
 };
 
 function targetFromRun(run: string): string {
@@ -46,6 +52,30 @@ export function targetKey(s: Scope): string {
   ]);
 }
 
+function parseJsonArray(raw: unknown): readonly string[] | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map(String) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseJsonObject(
+  raw: unknown,
+): Readonly<Record<string, unknown>> | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export class State {
   db: DatabaseSync;
   constructor(file = ".state/runs.db") {
@@ -57,6 +87,10 @@ export class State {
     this.db.exec(`
       PRAGMA busy_timeout=3000;
       PRAGMA journal_mode=WAL;
+      CREATE TABLE IF NOT EXISTS schema_meta(
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS locks(
         subject TEXT NOT NULL,
         lease TEXT UNIQUE,
@@ -66,9 +100,28 @@ export class State {
         target TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (target, subject)
       );
-      CREATE TABLE IF NOT EXISTS journal(marker TEXT PRIMARY KEY, run TEXT, kind TEXT, owner TEXT, resource TEXT);
+      CREATE TABLE IF NOT EXISTS journal(
+        marker TEXT PRIMARY KEY,
+        run TEXT,
+        kind TEXT,
+        owner TEXT,
+        resource TEXT
+      );
+      CREATE TABLE IF NOT EXISTS journal_meta(
+        marker TEXT PRIMARY KEY,
+        handler_version TEXT,
+        deployment_id TEXT,
+        depends_on TEXT,
+        meta TEXT,
+        created_at INTEGER
+      );
     `);
     this.migrateLocksTableIfNeeded();
+    this.db
+      .prepare(
+        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '2')",
+      )
+      .run();
   }
 
   private migrateLocksTableIfNeeded() {
@@ -249,13 +302,42 @@ export function inspectState(state: State): {
   locks: LockRow[];
   journal: JournalRow[];
 } {
+  const rawJournal = state.db
+    .prepare(
+      `SELECT j.marker, j.run, j.kind, j.owner, j.resource,
+              m.handler_version, m.deployment_id, m.depends_on, m.meta, m.created_at
+       FROM journal j
+       LEFT JOIN journal_meta m ON m.marker = j.marker`,
+    )
+    .all() as Array<Record<string, unknown>>;
+
   return {
     locks: state.db
       .prepare("SELECT subject, lease, run, status, heartbeat, target FROM locks")
       .all() as LockRow[],
-    journal: state.db
-      .prepare("SELECT marker, run, kind, owner, resource FROM journal")
-      .all() as JournalRow[],
+    journal: rawJournal.map((row) => {
+      const handlerVersion =
+        typeof row.handler_version === "string" ? row.handler_version : null;
+      const deploymentId =
+        typeof row.deployment_id === "string" ? row.deployment_id : null;
+      const dependsOn = parseJsonArray(row.depends_on);
+      const meta = parseJsonObject(row.meta);
+      const createdAt =
+        typeof row.created_at === "number" ? row.created_at : null;
+      return {
+        marker: String(row.marker),
+        run: String(row.run),
+        kind: String(row.kind),
+        owner: String(row.owner),
+        resource: row.resource === null || row.resource === undefined ? null : String(row.resource),
+        ...(handlerVersion !== null ? { handlerVersion } : {}),
+        ...(deploymentId !== null ? { deploymentId } : {}),
+        ...(dependsOn ? { dependsOn } : {}),
+        ...(meta ? { meta } : {}),
+        ...(createdAt !== null ? { createdAt } : {}),
+        legacy: createdAt === null && handlerVersion === null && meta === null,
+      };
+    }),
   };
 }
 
@@ -294,5 +376,6 @@ export function purgeJournal(
   const res = state.db
     .prepare("DELETE FROM journal WHERE marker=?")
     .run(marker);
+  state.db.prepare("DELETE FROM journal_meta WHERE marker=?").run(marker);
   return { deleted: Number(res.changes) };
 }

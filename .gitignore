@@ -4,5 +4,7 @@ node_modules/
 .env*
 *.local.json
 reports/
+output/
+tmp/
 plugins/*
 !plugins/README.md

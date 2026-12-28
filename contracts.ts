@@ -1,4 +1,4 @@
-/** 设计契约 v2。通用运行时接口。 */
+/** 设计契约 v2。通用运行时接口（向后兼容扩展）。 */
 export type Target = Readonly<{
   project: string;
   environment: string;
@@ -33,15 +33,32 @@ export type Pool = {
   ): Promise<void>;
 };
 export type Resource = Readonly<{ kind: string; id: string; ownerRef: string }>;
+export type ReconcileOutcome =
+  | Readonly<{ status: "found"; resource: Resource }>
+  | Readonly<{ status: "absent" }>
+  | Readonly<{ status: "unknown"; reason?: string }>;
+export type JournalReserveOptions = Readonly<{
+  handlerVersion?: string;
+  deploymentId?: string;
+  dependsOn?: readonly string[];
+  meta?: Readonly<Record<string, unknown>>;
+}>;
 export type Journal = {
-  reserve(kind: string, ownerRef: string): Promise<string>;
+  reserve(
+    kind: string,
+    ownerRef: string,
+    options?: JournalReserveOptions,
+  ): Promise<string>;
   bind(reservation: string, resource: Resource): Promise<void>;
 };
 export type Adapter<A> = {
   verifyTarget(scope: Scope): Promise<void>;
   open(scope: Scope, lease: Lease, journal: Journal): Promise<A>;
   subject(scope: Scope, actor: A): Promise<string>;
-  reconcile(scope: Scope, reservation: string): Promise<Resource | null>;
+  reconcile(
+    scope: Scope,
+    reservation: string,
+  ): Promise<Resource | ReconcileOutcome | null>;
   cleanup(scope: Scope, resource: Resource): Promise<void>;
   close(scope: Scope, actor: A): Promise<void>;
 };
@@ -72,18 +89,75 @@ export type ExternalCaseRef = Readonly<{
   title?: string;
   priority?: string;
 }>;
+export type StepStatus = "passed" | "failed" | "skipped" | "not_run";
 export type StepRecord = Readonly<{
   id: string;
   name: string;
   externalCaseIds?: readonly string[];
-  status: "passed" | "failed" | "skipped";
+  status: StepStatus;
   expected?: string;
   actual?: string;
   durationMs: number;
   errorCode?: string;
 }>;
+export type EvidenceLevel =
+  | "live-e2e"
+  | "api"
+  | "ui-mock"
+  | "ui-viewport-emulated"
+  | "mixed";
+export type CleanupVerification = "verified" | "unverified" | "pending";
+export type DocSnapshotMeta = Readonly<{
+  source: string;
+  method?: "mcp" | "browser" | "xlsx" | "csv" | "local" | "unknown";
+  totalRows?: number;
+  lastRowId?: string;
+  truncated: boolean | "unknown";
+  note?: string;
+  capturedAt?: string;
+  sha256?: string;
+}>;
+export type ExternalCoverageStatus =
+  | "PASSED"
+  | "FAILED"
+  | "BLOCKED"
+  | "SKIPPED"
+  | "NOT_RUN"
+  | "PARTIAL";
+export type ExternalCoverageRow = Readonly<{
+  caseId: string;
+  source: string;
+  title: string;
+  priority: string;
+  autoCaseIds: readonly string[];
+  status: ExternalCoverageStatus;
+  cleanup: Result["cleanup"];
+  evidenceLevel?: EvidenceLevel;
+  evidence?: string;
+  note?: string;
+}>;
+export type ExternalCoverageSummary = Readonly<{
+  total: number;
+  passed: number;
+  failed: number;
+  blocked: number;
+  skipped: number;
+  notRun: number;
+  partial: number;
+  passRate: number | null;
+  executedRate: number | null;
+  rows: readonly ExternalCoverageRow[];
+}>;
+export type DeployMigrationDrift = Readonly<{
+  drifted: boolean;
+  modified?: readonly string[];
+  missing?: readonly string[];
+}>;
 export type DeployManifest = Readonly<{
   version?: number;
+  deploymentId?: string;
+  status?: "deploying" | "ready" | "failed";
+  verificationLevel?: "artifact-only" | "live-verified" | "unverified";
   branch?: string;
   sourceMode?: string;
   commitSha?: string;
@@ -91,13 +165,20 @@ export type DeployManifest = Readonly<{
   jarAction?: string;
   jarSha256?: string;
   jarCommitSha?: string;
+  jarSourceVerified?: boolean;
   incrementalMigrationCount?: number;
   latestMigration?: string | null;
+  migrationDrift?: DeployMigrationDrift;
   features?: Readonly<Record<string, boolean>>;
   entryOrigin?: string;
   ui?: Readonly<{
+    mode?: string;
     pcOrigin?: string | null;
+    pcTreeSha?: string | null;
+    pcAction?: string | null;
     mobileOrigin?: string | null;
+    mobileTreeSha?: string | null;
+    mobileAction?: string | null;
     commitSha?: string;
   }>;
   deployedAt?: string;
@@ -125,6 +206,7 @@ export type PluginRunOptions = Readonly<{
   reportJsonPath?: string;
   reportMdPath?: string;
   docSource?: string;
+  docSnapshot?: DocSnapshotMeta;
 }>;
 export type BatchCaseReport = Readonly<{
   id: string;
@@ -133,6 +215,7 @@ export type BatchCaseReport = Readonly<{
   mode?: Target["mode"];
   roles?: readonly string[];
   needsUi?: boolean;
+  evidenceLevel?: EvidenceLevel;
   externalRefs?: readonly ExternalCaseRef[];
   passed: boolean;
   durationMs: number;
@@ -142,8 +225,10 @@ export type BatchCaseReport = Readonly<{
   screenshots?: readonly string[];
   uiIssueCount?: number;
   traceCount?: number;
+  unmanagedWrites?: readonly string[];
 }>;
 export type BatchRunReport = Readonly<{
+  schemaVersion?: number;
   batchId: string;
   plugin: string;
   startedAt: string;
@@ -151,8 +236,14 @@ export type BatchRunReport = Readonly<{
   durationMs: number;
   ok: boolean;
   docSource?: string;
+  docSnapshot?: DocSnapshotMeta;
+  coverageIncomplete?: boolean;
+  cleanupVerification?: CleanupVerification;
+  evidenceLevels?: readonly EvidenceLevel[];
+  unmanagedWriteCases?: number;
   expectCommit?: string;
   manifest?: DeployManifest;
+  coverage?: ExternalCoverageSummary;
   summary: Readonly<{
     total: number;
     passed: number;

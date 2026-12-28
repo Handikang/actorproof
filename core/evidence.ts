@@ -34,6 +34,7 @@ export type FailureReport = {
   steps?: StepRecord[];
   uiIssues: Record<string, readonly UiIssue[]>;
   screenshots: string[];
+  unmanagedWrites?: string[];
 };
 
 export type ScreenshotTarget = {
@@ -42,6 +43,13 @@ export type ScreenshotTarget = {
 
 export type StepMeta = {
   id?: string;
+  externalCaseIds?: readonly string[];
+  expected?: string;
+};
+
+export type PlannedStepSpec = {
+  id?: string;
+  name: string;
   externalCaseIds?: readonly string[];
   expected?: string;
 };
@@ -82,11 +90,59 @@ export class EvidenceCollector {
   private readonly traces: TraceEntry[] = [];
   private readonly errors: FailureErrorEntry[] = [];
   private readonly steps: StepRecord[] = [];
+  private readonly plannedSteps: PlannedStepSpec[] = [];
+  private readonly unmanagedWrites: string[] = [];
   private readonly uiIssues: Record<string, readonly UiIssue[]> = {};
   private stepSeq = 0;
 
   constructor(maxTraces = 20) {
     this.maxTraces = maxTraces;
+  }
+
+  planSteps(specs: readonly PlannedStepSpec[]): void {
+    for (const s of specs) {
+      this.plannedSteps.push({
+        ...s,
+        externalCaseIds: s.externalCaseIds ? [...s.externalCaseIds] : undefined,
+      });
+    }
+  }
+
+  finalizeUnrunSteps(
+    status: "skipped" | "not_run" = "skipped",
+    reason = "前序步骤失败，未执行",
+  ): void {
+    if (!this.plannedSteps.length) return;
+    const seenIds = new Set(this.steps.map((s) => s.id));
+    const seenNames = new Set(this.steps.map((s) => s.name));
+    for (const spec of this.plannedSteps) {
+      if ((spec.id && seenIds.has(spec.id)) || seenNames.has(spec.name)) {
+        continue;
+      }
+      const id = spec.id ?? `step-${++this.stepSeq}`;
+      seenIds.add(id);
+      seenNames.add(spec.name);
+      this.recordStep({
+        id,
+        name: spec.name,
+        externalCaseIds: spec.externalCaseIds,
+        status,
+        expected: spec.expected,
+        actual: reason,
+        durationMs: 0,
+      });
+    }
+  }
+
+  recordUnmanagedWrite(description: string): void {
+    const clean = redactText(description, 200).trim();
+    if (clean && !this.unmanagedWrites.includes(clean)) {
+      this.unmanagedWrites.push(clean);
+    }
+  }
+
+  getUnmanagedWrites(): readonly string[] {
+    return [...this.unmanagedWrites];
   }
 
   recordTrace(entry: TraceEntry): void {
@@ -240,6 +296,9 @@ export class EvidenceCollector {
       ...(this.steps.length ? { steps: [...this.steps] } : {}),
       uiIssues: { ...this.uiIssues },
       screenshots: [...(meta.screenshots ?? [])],
+      ...(this.unmanagedWrites.length
+        ? { unmanagedWrites: [...this.unmanagedWrites] }
+        : {}),
     };
     const file = join(dir, "report.json");
     writeFileSync(file, JSON.stringify(report, null, 2), "utf8");

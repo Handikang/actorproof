@@ -13,6 +13,7 @@ import { join, resolve } from "node:path";
 import { EvidenceCollector, redactText } from "../core/evidence.ts";
 import {
   buildBatchReport,
+  computeExternalCoverage,
   loadDeployManifest,
   renderBatchReportMarkdown,
   verifyDeployManifest,
@@ -301,4 +302,143 @@ test("CLI run supports --manifest, --expect-commit, --report-json and --report-m
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("external coverage marks unexecuted subsequent refs as SKIPPED instead of FAILED, and guards truncated doc snapshots", () => {
+  const cases = [
+    {
+      id: "AUTO-1",
+      name: "multi-step",
+      mode: "write" as const,
+      roles: ["A"],
+      evidenceLevel: "api" as const,
+      externalRefs: [
+        { source: "doc:1", caseId: "Row-1", title: "第一步", priority: "P0" },
+        { source: "doc:1", caseId: "Row-2", title: "第二步失败", priority: "P0" },
+        { source: "doc:1", caseId: "Row-3", title: "后续未执行", priority: "P0" },
+      ],
+      passed: false,
+      durationMs: 100,
+      result: {
+        outcome: "failed" as const,
+        cleanup: "clean" as const,
+        runId: "r-1",
+        attempt: 1,
+        reason: "scenario:STEP2_ERR",
+      },
+      steps: [
+        {
+          id: "step-1",
+          name: "Row-1",
+          externalCaseIds: ["Row-1"],
+          status: "passed" as const,
+          durationMs: 20,
+        },
+        {
+          id: "step-2",
+          name: "Row-2",
+          externalCaseIds: ["Row-2"],
+          status: "failed" as const,
+          errorCode: "STEP2_ERR",
+          durationMs: 30,
+        },
+      ],
+    },
+  ];
+
+  const cov = computeExternalCoverage(cases, "doc:1")!;
+  assert.equal(cov.passed, 1);
+  assert.equal(cov.failed, 1);
+  assert.equal(cov.skipped, 1);
+  assert.equal(cov.rows.find((r) => r.caseId === "Row-3")?.status, "SKIPPED");
+
+  // Truncated doc snapshot must prevent overall ok=true even when executed cases pass
+  const truncatedReport = buildBatchReport({
+    plugin: "demo",
+    startedAt: Date.now() - 10,
+    docSnapshot: {
+      source: "doc:1",
+      method: "mcp",
+      totalRows: 103,
+      lastRowId: "Row-103",
+      truncated: true,
+    },
+    cases: [
+      {
+        id: "AUTO-OK",
+        name: "ok-case",
+        mode: "read",
+        evidenceLevel: "ui-mock",
+        passed: true,
+        durationMs: 10,
+        result: { outcome: "passed", cleanup: "clean", runId: "r-2", attempt: 1 },
+      },
+    ],
+  });
+  assert.equal(truncatedReport.coverageIncomplete, true);
+  assert.equal(truncatedReport.ok, false);
+  const md = renderBatchReportMarkdown(truncatedReport);
+  assert.ok(md.includes("已截断"));
+  assert.ok(md.includes("ui-mock"));
+
+  // Unmanaged writes downgrade cleanupVerification to unverified and fail strict ok
+  const unmanagedReport = buildBatchReport({
+    plugin: "demo",
+    startedAt: Date.now() - 10,
+    cases: [
+      {
+        id: "AUTO-UNM",
+        name: "unmanaged",
+        mode: "write",
+        passed: true,
+        durationMs: 10,
+        result: { outcome: "passed", cleanup: "clean", runId: "r-3", attempt: 1 },
+        unmanagedWrites: ["POST /feedback"],
+      },
+    ],
+  });
+  assert.equal(unmanagedReport.cleanupVerification, "unverified");
+  assert.equal(unmanagedReport.ok, false);
+});
+
+test("verifyDeployManifest v2 blocks deploying/failed status, migration drift, and stale UI", () => {
+  const base: DeployManifest = {
+    version: 2,
+    deploymentId: "dep-123",
+    status: "ready",
+    verificationLevel: "artifact-only",
+    commitSha: "abcdef123456",
+    jarAction: "cache-hit",
+    jarCommitSha: "abcdef123456",
+    migrationDrift: { drifted: false, modified: [], missing: [] },
+    ui: { pcOrigin: "http://127.0.0.1:8081", pcAction: "reuse-runtime" },
+  };
+  verifyDeployManifest(base, "abcdef1", { requireUiPc: true });
+
+  assert.throws(
+    () => verifyDeployManifest({ ...base, status: "deploying" }, "abcdef1"),
+    (e: unknown) => e instanceof DiagnosticError && e.code === "DEPLOY_NOT_READY",
+  );
+  assert.throws(
+    () =>
+      verifyDeployManifest(
+        {
+          ...base,
+          migrationDrift: { drifted: true, modified: ["001.sql"] },
+        },
+        "abcdef1",
+      ),
+    (e: unknown) =>
+      e instanceof DiagnosticError && e.code === "DEPLOY_MIGRATION_DRIFT",
+  );
+  assert.throws(
+    () =>
+      verifyDeployManifest(
+        { ...base, ui: { ...base.ui, pcAction: "skipped-stale" } },
+        "abcdef1",
+        { requireUiPc: true },
+      ),
+    (e: unknown) =>
+      e instanceof DiagnosticError && e.code === "DEPLOY_STALE_UI_PC",
+  );
 });

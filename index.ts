@@ -7,14 +7,23 @@ export type {
   Adapter,
   BatchCaseReport,
   BatchRunReport,
+  CleanupVerification,
   DeployManifest,
+  DeployMigrationDrift,
+  DocSnapshotMeta,
+  EvidenceLevel,
   ExternalCaseRef,
+  ExternalCoverageRow,
+  ExternalCoverageStatus,
+  ExternalCoverageSummary,
   Journal,
+  JournalReserveOptions,
   Lease,
   Need,
   PluginCaseSummary,
   PluginRunOptions,
   Pool,
+  ReconcileOutcome,
   Resource,
   Result,
   Roles,
@@ -22,6 +31,7 @@ export type {
   Scenario,
   Scope,
   StepRecord,
+  StepStatus,
   Target,
   TestPlugin,
 } from "./contracts.ts";
@@ -58,10 +68,24 @@ export {
 
 export {
   DiagnosticError,
+  normalizeReconcileOutcome,
   passed,
   runner,
+  sortJournalForCleanup,
   type ErrorHandler,
 } from "./core/runner.ts";
+
+export {
+  ResourceRegistry,
+  waitUntilAbsent,
+  type ResourceHandler,
+  type ResourceReconcileInput,
+} from "./core/resources.ts";
+
+export {
+  discoverCases,
+  type DiscoverCasesOptions,
+} from "./core/cases.ts";
 
 export {
   State,
@@ -83,6 +107,7 @@ export {
   sanitizePath,
   type FailureErrorEntry,
   type FailureReport,
+  type PlannedStepSpec,
   type ScreenshotTarget,
   type StepMeta,
   type TraceEntry,
@@ -90,10 +115,13 @@ export {
 
 export {
   buildBatchReport,
+  computeExternalCoverage,
   loadDeployManifest,
+  loadDocSnapshot,
   renderBatchReportMarkdown,
   verifyDeployManifest,
   writeBatchReports,
+  type VerifyManifestOptions,
 } from "./core/reporter.ts";
 
 export {
