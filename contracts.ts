@@ -300,7 +300,7 @@ export type JournalRecoveryItem = Readonly<{
   handlerVersion?: string | null;
   deploymentId?: string | null;
   status: JournalRecoveryItemStatus;
-  action?: "absent" | "deleted" | "skipped";
+  action?: "absent" | "deleted" | "skipped" | "unknown";
   reason?: string;
 }>;
 export type JournalRecoveryReport = Readonly<{

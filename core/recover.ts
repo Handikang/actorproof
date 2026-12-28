@@ -122,9 +122,14 @@ export type RecoveryDeploymentPolicy = "if-recorded" | "require" | "none";
 export type RecoverJournalOptions<Ctx = unknown> = {
   target: Pick<Target, "project" | "environment" | "origin">;
   registry: ResourceRegistry<Ctx>;
-  /** Resolves a verified runtime context for the given persisted entry; throw or return `{ ok: false, reason }` to block safely. */
+  /**
+   * Resolves a verified runtime context for the given persisted entry; throw or return `{ ok: false, reason }`
+   * to block safely. The second `signal` parameter aborts when the caller cancels OR when recovery claim
+   * ownership is lost, so multi-step handlers can stop subsequent write requests immediately.
+   */
   resolveContext(
     entry: JournalEntry,
+    signal: AbortSignal,
   ): Promise<
     | { ok: true; ctx: Ctx }
     | { ok: false; reason: string }
@@ -195,27 +200,33 @@ export async function recoverPendingJournal<Ctx>(
   );
   const autoRenewClaim = options.autoRenewClaim ?? true;
 
-  const rows = state.db
+  // Initial scan only discovers candidate runs; each run's journal rows are reloaded AFTER acquiring its claim.
+  const candidateRows = state.db
     .prepare(
-      `SELECT j.rowid, j.marker, j.run, j.kind, j.owner, j.resource,
-              m.handler_version, m.deployment_id, m.depends_on, m.meta, m.created_at
-       FROM journal j
-       LEFT JOIN journal_meta m ON m.marker = j.marker
-       ORDER BY j.rowid DESC`,
+      `SELECT run, MAX(rowid) AS max_rowid
+       FROM journal
+       GROUP BY run
+       ORDER BY max_rowid DESC`,
     )
-    .all() as PersistedRow[];
+    .all() as Array<{ run: string; max_rowid: number }>;
 
-  const filtered = options.runMatch
-    ? rows.filter((r) => matchesRunFilter(r.run, options.runMatch!))
-    : rows;
+  const candidateRuns = options.runMatch
+    ? candidateRows
+        .map((r) => String(r.run))
+        .filter((rawRun) => matchesRunFilter(rawRun, options.runMatch!))
+    : candidateRows.map((r) => String(r.run));
 
-  // Group rows by run so exclusive recovery ownership and cleanup ordering are scoped per run.
-  const rowsByRun = new Map<string, PersistedRow[]>();
-  for (const row of filtered) {
-    const group = rowsByRun.get(row.run);
-    if (group) group.push(row);
-    else rowsByRun.set(row.run, [row]);
-  }
+  const loadRunRows = (rawRun: string): PersistedRow[] =>
+    state.db
+      .prepare(
+        `SELECT j.rowid, j.marker, j.run, j.kind, j.owner, j.resource,
+                m.handler_version, m.deployment_id, m.depends_on, m.meta, m.created_at
+         FROM journal j
+         LEFT JOIN journal_meta m ON m.marker = j.marker
+         WHERE j.run=?
+         ORDER BY j.rowid DESC`,
+      )
+      .all(rawRun) as PersistedRow[];
 
   const items: JournalRecoveryItem[] = [];
   let cleaned = 0;
@@ -238,14 +249,33 @@ export async function recoverPendingJournal<Ctx>(
     });
   };
 
-  for (const [rawRun, groupRows] of rowsByRun.entries()) {
+  const pushFailed = (
+    entry: JournalEntry,
+    reason: string,
+    action: "skipped" | "unknown",
+  ) => {
+    failed++;
+    items.push({
+      marker: entry.marker,
+      kind: entry.kind,
+      ownerRef: entry.ownerRef,
+      resourceId: entry.resourceId ?? null,
+      handlerVersion: entry.handlerVersion ?? null,
+      deploymentId: entry.deploymentId ?? null,
+      status: "failed",
+      action,
+      reason,
+    });
+  };
+
+  for (const rawRun of candidateRuns) {
     options.signal?.throwIfAborted();
-    const ordered = sortJournalForCleanup(groupRows);
     const parsedRun = parseRunKey(rawRun);
 
     // 1. Target project / environment / origin must strictly match BEFORE claiming or issuing requests
     if (!parsedRun) {
-      for (const row of ordered) pushBlocked(parseEntry(row), "MALFORMED_RUN_KEY");
+      const currentRows = sortJournalForCleanup(loadRunRows(rawRun));
+      for (const row of currentRows) pushBlocked(parseEntry(row), "MALFORMED_RUN_KEY");
       continue;
     }
     if (
@@ -253,8 +283,9 @@ export async function recoverPendingJournal<Ctx>(
       parsedRun.environment !== options.target.environment ||
       parsedRun.origin !== options.target.origin
     ) {
+      const currentRows = sortJournalForCleanup(loadRunRows(rawRun));
       const reason = `TARGET_ENV_MISMATCH:journal=${parsedRun.project}/${parsedRun.environment}/${parsedRun.origin},current=${options.target.project}/${options.target.environment}/${options.target.origin}`;
-      for (const row of ordered) pushBlocked(parseEntry(row), reason);
+      for (const row of currentRows) pushBlocked(parseEntry(row), reason);
       continue;
     }
 
@@ -263,7 +294,8 @@ export async function recoverPendingJournal<Ctx>(
       options.deploymentCheckFailureReason &&
       !options.allowDeploymentMismatch
     ) {
-      for (const row of ordered) {
+      const currentRows = sortJournalForCleanup(loadRunRows(rawRun));
+      for (const row of currentRows) {
         pushBlocked(parseEntry(row), options.deploymentCheckFailureReason);
       }
       continue;
@@ -278,7 +310,8 @@ export async function recoverPendingJournal<Ctx>(
       now: nowFn(),
     });
     if (!claim.ok) {
-      for (const row of ordered) pushBlocked(parseEntry(row), claim.reason);
+      const currentRows = sortJournalForCleanup(loadRunRows(rawRun));
+      for (const row of currentRows) pushBlocked(parseEntry(row), claim.reason);
       continue;
     }
 
@@ -288,6 +321,22 @@ export async function recoverPendingJournal<Ctx>(
       : claimAbort.signal;
     let claimLost = false;
     let renewTimer: NodeJS.Timeout | undefined;
+
+    const ensureClaimStillValid = (): boolean => {
+      if (claimLost || claimAbort.signal.aborted) {
+        claimLost = true;
+        return false;
+      }
+      if (!isRecoveryClaimActive(state, rawRun, claim.claimId, nowFn())) {
+        claimLost = true;
+        if (!claimAbort.signal.aborted) {
+          claimAbort.abort(new DiagnosticError("RECOVERY_CLAIM_LOST"));
+        }
+        return false;
+      }
+      return true;
+    };
+
     if (autoRenewClaim) {
       const renewEvery = Math.max(50, Math.floor(claimLeaseMs / 3));
       renewTimer = setInterval(() => {
@@ -312,15 +361,18 @@ export async function recoverPendingJournal<Ctx>(
     }
 
     try {
+      // 2b. Reload latest journal + journal_meta AFTER acquiring exclusive ownership so stale snapshots never replay
+      const freshRows = loadRunRows(rawRun);
+      if (freshRows.length === 0) {
+        continue;
+      }
+      const ordered = sortJournalForCleanup(freshRows);
+
       for (const row of ordered) {
         options.signal?.throwIfAborted();
         const entry = parseEntry(row);
 
-        if (
-          claimLost ||
-          !isRecoveryClaimActive(state, rawRun, claim.claimId, nowFn())
-        ) {
-          claimLost = true;
+        if (!ensureClaimStillValid()) {
           pushBlocked(entry, "RECOVERY_CLAIM_LOST");
           continue;
         }
@@ -367,16 +419,21 @@ export async function recoverPendingJournal<Ctx>(
           continue;
         }
 
-        // 7. Re-acquire & verify runtime identity context for this entry
+        // 7. Re-acquire & verify runtime identity context for this entry (passing effectiveSignal)
         let ctx: Ctx;
         try {
-          const resolved = await options.resolveContext(entry);
+          const resolved = await options.resolveContext(entry, effectiveSignal);
           if (!resolved.ok) {
             pushBlocked(entry, resolved.reason);
             continue;
           }
           ctx = resolved.ctx;
         } catch (err) {
+          if (claimLost || claimAbort.signal.aborted) {
+            claimLost = true;
+            pushBlocked(entry, "RECOVERY_CLAIM_LOST");
+            continue;
+          }
           pushBlocked(
             entry,
             err instanceof DiagnosticError
@@ -387,16 +444,13 @@ export async function recoverPendingJournal<Ctx>(
         }
 
         // Re-verify claim ownership right before network reconcile/delete
-        if (
-          claimLost ||
-          !isRecoveryClaimActive(state, rawRun, claim.claimId, nowFn())
-        ) {
-          claimLost = true;
+        if (!ensureClaimStillValid()) {
           pushBlocked(entry, "RECOVERY_CLAIM_LOST");
           continue;
         }
 
         // 8. Execute reconcile (if unbound) and cleanup + verifyAbsent OUTSIDE any SQLite transaction
+        let cleanupInvoked = false;
         try {
           let targetResource: Resource | null = null;
           if (entry.resourceId === null || entry.resourceId === undefined) {
@@ -409,11 +463,19 @@ export async function recoverPendingJournal<Ctx>(
                   ownerRef: entry.ownerRef,
                   meta: entry.meta,
                 },
-                { handlerVersion: entry.handlerVersion },
+                {
+                  handlerVersion: entry.handlerVersion,
+                  signal: effectiveSignal,
+                },
               ),
             );
             if (outcome.status === "unknown") {
-              pushBlocked(entry, outcome.reason ?? "RECONCILE_UNKNOWN");
+              if (claimLost || claimAbort.signal.aborted) {
+                claimLost = true;
+                pushBlocked(entry, "RECOVERY_CLAIM_LOST");
+              } else {
+                pushBlocked(entry, outcome.reason ?? "RECONCILE_UNKNOWN");
+              }
               continue;
             }
             if (outcome.status === "absent") {
@@ -460,6 +522,14 @@ export async function recoverPendingJournal<Ctx>(
             continue;
           }
 
+          // Re-verify cancellation signal and claim ownership AFTER reconcile and right BEFORE calling cleanup!
+          options.signal?.throwIfAborted();
+          if (!ensureClaimStillValid()) {
+            pushBlocked(entry, "RECOVERY_CLAIM_LOST");
+            continue;
+          }
+
+          cleanupInvoked = true;
           await options.registry.cleanup(ctx, targetResource, {
             handlerVersion: entry.handlerVersion,
             meta: entry.meta,
@@ -477,7 +547,8 @@ export async function recoverPendingJournal<Ctx>(
           );
           if (!purged.ok) {
             claimLost = true;
-            pushBlocked(entry, purged.reason);
+            // Cleanup was already invoked externally; report unknown outcome rather than skipped
+            pushFailed(entry, "RECOVERY_CLAIM_LOST_AFTER_CLEANUP", "unknown");
             continue;
           }
           cleaned++;
@@ -492,24 +563,32 @@ export async function recoverPendingJournal<Ctx>(
             action: "deleted",
           });
         } catch (err) {
-          failed++;
+          if (options.signal?.aborted) {
+            throw err;
+          }
+          const lostClaim =
+            claimLost ||
+            claimAbort.signal.aborted ||
+            !isRecoveryClaimActive(state, rawRun, claim.claimId, nowFn());
+          if (lostClaim) {
+            claimLost = true;
+            if (!claimAbort.signal.aborted) {
+              claimAbort.abort(new DiagnosticError("RECOVERY_CLAIM_LOST"));
+            }
+            if (!cleanupInvoked) {
+              pushBlocked(entry, "RECOVERY_CLAIM_LOST");
+            } else {
+              pushFailed(entry, "RECOVERY_CLAIM_LOST_DURING_CLEANUP", "unknown");
+            }
+            continue;
+          }
           const reason =
             err instanceof DiagnosticError
               ? `${err.code}:${err.message}`
               : err instanceof Error
                 ? err.message
                 : String(err);
-          items.push({
-            marker: entry.marker,
-            kind: entry.kind,
-            ownerRef: entry.ownerRef,
-            resourceId: entry.resourceId ?? null,
-            handlerVersion: entry.handlerVersion,
-            deploymentId: entry.deploymentId ?? null,
-            status: "failed",
-            action: "skipped",
-            reason,
-          });
+          pushFailed(entry, reason, cleanupInvoked ? "unknown" : "skipped");
         }
       }
 

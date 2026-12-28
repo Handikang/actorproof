@@ -1491,13 +1491,16 @@ test("Review2 Issue 1: recovery blocks active runs, cleaning runs, abnormal hear
       });
       assert.equal(newClaim.ok, true);
 
-      // Old recoverer wakes up and finishes cleanup -> MUST NOT purge journal, unlock run, or delete new claim
+      // Old recoverer wakes up and finishes cleanup -> MUST NOT purge journal, unlock run, or delete new claim,
+      // and MUST report action="unknown" (cleanup already invoked) rather than "skipped"
       resumeOld();
       const oldReport = await oldPromise;
       assert.equal(oldReport.ok, false);
       assert.equal(oldReport.cleaned, 0);
+      assert.equal(oldReport.failed, 1);
       assert.equal(oldReport.releasedLocks, 0);
-      assert.equal(oldReport.items[0].reason, "RECOVERY_CLAIM_LOST");
+      assert.equal(oldReport.items[0].action, "unknown");
+      assert.equal(oldReport.items[0].reason, "RECOVERY_CLAIM_LOST_AFTER_CLEANUP");
       assert.equal(inspectState(s).journal.length, 1);
       assert.equal(inspectState(s).locks.length, 2);
       const claims = inspectRecoveryClaims(s);
@@ -1592,5 +1595,587 @@ test("Review2 Issue 2: core recovery blocks missing current deploymentId for fin
     assert.equal(deleteCalls, 1);
   } finally {
     s.close();
+  }
+});
+
+test("Review3 Issue 1: claim expiry during reconcile skips cleanup, auto-renew allows long reconcile, and mid-cleanup claim loss aborts subsequent writes", async () => {
+  const { recoverPendingJournal } = await import("../core/recover.ts");
+  const { claimRunForRecovery, inspectRecoveryClaims } = await import(
+    "../core/state.ts"
+  );
+
+  // --- 1a. Lease expires (or gets taken over) during reconcile -> 0 cleanup calls, action="skipped" ---
+  for (const takeover of [false, true]) {
+    const s = new State(":memory:");
+    try {
+      const runScope = scope();
+      const runKey = key(runScope);
+      const p = pool(s, accounts);
+      const leases = await p.acquire(runScope, approval.roles);
+      await p.release(runScope, Object.values(leases), "quarantine");
+      const owner = leases.author.accountRef;
+
+      s.db
+        .prepare("INSERT INTO journal VALUES(?,?,?,?,?)")
+        .run("m-rec-exp", runKey, "item", owner, null);
+      s.db
+        .prepare(
+          "INSERT INTO journal_meta(marker, handler_version, deployment_id, depends_on, meta, created_at) VALUES(?,?,?,?,?,?)",
+        )
+        .run("m-rec-exp", "1.0.0", "dep-1", null, JSON.stringify({}), Date.now());
+
+      let fakeNow = 2_000_000;
+      let cleanupCalls = 0;
+      const reg = new ResourceRegistry<null>();
+      reg.register({
+        kind: "item",
+        version: "1.0.0",
+        async create() {
+          return { id: "it-found", data: {} };
+        },
+        async reconcile(_ctx, entry) {
+          // Advance clock by 90s past default 30s claim TTL during async reconcile
+          fakeNow += 90_000;
+          if (takeover) {
+            const grabbed = claimRunForRecovery(s, runKey, {
+              owner: "successor-recoverer",
+              leaseMs: 30_000,
+              now: fakeNow,
+            });
+            assert.equal(grabbed.ok, true);
+          }
+          return {
+            status: "found",
+            resource: { kind: "item", id: "it-found", ownerRef: entry.ownerRef },
+          };
+        },
+        async cleanup() {
+          cleanupCalls++;
+        },
+      });
+
+      const report = await recoverPendingJournal(s, {
+        target: runScope.target,
+        registry: reg,
+        expectedDeploymentId: "dep-1",
+        autoRenewClaim: false,
+        now: () => fakeNow,
+        async resolveContext() {
+          return { ok: true, ctx: null };
+        },
+      });
+      assert.equal(cleanupCalls, 0, `takeover=${takeover}: must NOT invoke cleanup after claim loss`);
+      assert.equal(report.ok, false);
+      assert.equal(report.blocked, 1);
+      assert.equal(report.failed, 0);
+      assert.equal(report.cleaned, 0);
+      assert.equal(report.releasedLocks, 0);
+      assert.equal(report.items[0].status, "blocked");
+      assert.equal(report.items[0].action, "skipped");
+      assert.equal(report.items[0].reason, "RECOVERY_CLAIM_LOST");
+      assert.equal(inspectState(s).journal.length, 1);
+      assert.equal(inspectState(s).locks.length, 2);
+      if (takeover) {
+        const claims = inspectRecoveryClaims(s);
+        assert.equal(claims.length, 1);
+        assert.equal(claims[0].owner, "successor-recoverer");
+      }
+    } finally {
+      s.close();
+    }
+  }
+
+  // --- 1b. Long-running reconcile succeeds when auto-renew keeps claim alive ---
+  {
+    const s = new State(":memory:");
+    try {
+      const runScope = scope();
+      const runKey = key(runScope);
+      const p = pool(s, accounts);
+      const leases = await p.acquire(runScope, approval.roles);
+      await p.release(runScope, Object.values(leases), "quarantine");
+      const owner = leases.author.accountRef;
+
+      s.db
+        .prepare("INSERT INTO journal VALUES(?,?,?,?,?)")
+        .run("m-long-rec", runKey, "item", owner, null);
+      s.db
+        .prepare(
+          "INSERT INTO journal_meta(marker, handler_version, deployment_id, depends_on, meta, created_at) VALUES(?,?,?,?,?,?)",
+        )
+        .run("m-long-rec", "1.0.0", "dep-1", null, JSON.stringify({}), Date.now());
+
+      let cleanupCalls = 0;
+      const reg = new ResourceRegistry<null>();
+      reg.register({
+        kind: "item",
+        version: "1.0.0",
+        async create() {
+          return { id: "it-long", data: {} };
+        },
+        async reconcile(_ctx, entry) {
+          // Wait longer than single 180ms lease TTL; auto-renew (~60ms) keeps claim valid
+          await new Promise((r) => setTimeout(r, 320));
+          return {
+            status: "found",
+            resource: { kind: "item", id: "it-long", ownerRef: entry.ownerRef },
+          };
+        },
+        async cleanup() {
+          cleanupCalls++;
+        },
+      });
+
+      const report = await recoverPendingJournal(s, {
+        target: runScope.target,
+        registry: reg,
+        expectedDeploymentId: "dep-1",
+        claimLeaseMs: 180,
+        autoRenewClaim: true,
+        async resolveContext() {
+          return { ok: true, ctx: null };
+        },
+      });
+      assert.equal(report.ok, true);
+      assert.equal(report.cleaned, 1);
+      assert.equal(report.releasedLocks, 2);
+      assert.equal(cleanupCalls, 1);
+      assert.equal(report.items[0].action, "deleted");
+      assert.deepEqual(inspectState(s), { locks: [], journal: [] });
+    } finally {
+      s.close();
+    }
+  }
+
+  // --- 1c. Mid-cleanup claim loss aborts subsequent multi-step writes and reports action="unknown" ---
+  {
+    const s = new State(":memory:");
+    try {
+      const runScope = scope();
+      const runKey = key(runScope);
+      const p = pool(s, accounts);
+      const leases = await p.acquire(runScope, approval.roles);
+      await p.release(runScope, Object.values(leases), "quarantine");
+      const owner = leases.author.accountRef;
+
+      s.db
+        .prepare("INSERT INTO journal VALUES(?,?,?,?,?)")
+        .run("m-multi-step", runKey, "item", owner, "it-multi");
+      s.db
+        .prepare(
+          "INSERT INTO journal_meta(marker, handler_version, deployment_id, depends_on, meta, created_at) VALUES(?,?,?,?,?,?)",
+        )
+        .run("m-multi-step", "1.0.0", "dep-1", null, JSON.stringify({}), Date.now());
+
+      let step1Writes = 0;
+      let step2Writes = 0;
+      const reg = new ResourceRegistry<{ signal: AbortSignal }>();
+      reg.register({
+        kind: "item",
+        version: "1.0.0",
+        async create() {
+          return { id: "it-multi", data: {} };
+        },
+        async reconcile() {
+          return { status: "absent" };
+        },
+        async cleanup(ctx) {
+          ctx.signal.throwIfAborted();
+          step1Writes++;
+          // Simulate another recoverer taking over the claim mid-cleanup
+          s.db
+            .prepare(
+              "UPDATE recovery_claims SET claim_id='stolen-claim', owner='other-proc', lease_until=? WHERE run=?",
+            )
+            .run(Date.now() + 60_000, runKey);
+          // Wait for auto-renew (~50ms) to detect loss and fire ctx.signal
+          await new Promise<void>((resolve, reject) => {
+            if (ctx.signal.aborted) {
+              reject(ctx.signal.reason);
+              return;
+            }
+            const timer = setTimeout(() => resolve(), 500);
+            ctx.signal.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timer);
+                reject(ctx.signal.reason);
+              },
+              { once: true },
+            );
+          });
+          ctx.signal.throwIfAborted();
+          step2Writes++;
+        },
+      });
+
+      const report = await recoverPendingJournal(s, {
+        target: runScope.target,
+        registry: reg,
+        expectedDeploymentId: "dep-1",
+        claimLeaseMs: 150,
+        autoRenewClaim: true,
+        async resolveContext(_entry, signal) {
+          return { ok: true, ctx: { signal } };
+        },
+      });
+      assert.equal(step1Writes, 1);
+      assert.equal(step2Writes, 0, "Subsequent write step MUST stop once claim is lost");
+      assert.equal(report.ok, false);
+      assert.equal(report.failed, 1);
+      assert.equal(report.blocked, 0);
+      assert.equal(report.cleaned, 0);
+      assert.equal(report.releasedLocks, 0);
+      assert.equal(report.items[0].status, "failed");
+      assert.equal(report.items[0].action, "unknown");
+      assert.equal(report.items[0].reason, "RECOVERY_CLAIM_LOST_DURING_CLEANUP");
+      assert.equal(inspectState(s).journal.length, 1);
+    } finally {
+      s.close();
+    }
+  }
+});
+
+test("Review3 Issue 2: post-claim journal reload prevents stale-snapshot duplicate cleanup, handles partial purges, and passes two-process SQLite interleaving", async () => {
+  const { recoverPendingJournal } = await import("../core/recover.ts");
+  const { inspectRecoveryClaims } = await import("../core/state.ts");
+  const { spawn } = await import("node:child_process");
+  const { pathToFileURL } = await import("node:url");
+
+  const twoAccounts = [
+    { ref: "acc-A", subject: "sub-A", capabilities: ["A"] },
+    { ref: "acc-B", subject: "sub-B", capabilities: ["B"] },
+  ];
+
+  // --- 2a. Fixed interleaving across two runs (A & B): Alpha(B) -> Beta(A) -> Alpha skips empty A ---
+  {
+    const s = new State(":memory:");
+    try {
+      const scopeA = { ...scope(), runId: "run-A" };
+      const scopeB = { ...scope(), runId: "run-B" };
+      const runKeyA = key(scopeA);
+      const runKeyB = key(scopeB);
+      const p = pool(s, twoAccounts);
+      const leasesA = await p.acquire(scopeA, { a: { capabilities: ["A"] } });
+      await p.release(scopeA, Object.values(leasesA), "quarantine");
+      const leasesB = await p.acquire(scopeB, { b: { capabilities: ["B"] } });
+      await p.release(scopeB, Object.values(leasesB), "quarantine");
+
+      // Insert A first (rowid 1), B second (rowid 2) so candidate order is [B, A]
+      s.db
+        .prepare("INSERT INTO journal VALUES(?,?,?,?,?)")
+        .run("m-A", runKeyA, "item", leasesA.a.accountRef, "res-A");
+      s.db
+        .prepare(
+          "INSERT INTO journal_meta(marker, handler_version, deployment_id, depends_on, meta, created_at) VALUES(?,?,?,?,?,?)",
+        )
+        .run("m-A", "1.0.0", "dep-1", null, JSON.stringify({}), Date.now());
+      s.db
+        .prepare("INSERT INTO journal VALUES(?,?,?,?,?)")
+        .run("m-B", runKeyB, "item", leasesB.b.accountRef, "res-B");
+      s.db
+        .prepare(
+          "INSERT INTO journal_meta(marker, handler_version, deployment_id, depends_on, meta, created_at) VALUES(?,?,?,?,?,?)",
+        )
+        .run("m-B", "1.0.0", "dep-1", null, JSON.stringify({}), Date.now());
+
+      const callOrder: string[] = [];
+      let alphaEnteredB!: () => void;
+      const alphaInB = new Promise<void>((r) => {
+        alphaEnteredB = r;
+      });
+      let resumeAlpha!: () => void;
+      const alphaGate = new Promise<void>((r) => {
+        resumeAlpha = r;
+      });
+
+      const buildReg = (tag: "alpha" | "beta") => {
+        const reg = new ResourceRegistry<null>();
+        reg.register({
+          kind: "item",
+          version: "1.0.0",
+          async create() {
+            return { id: "x", data: {} };
+          },
+          async reconcile() {
+            return { status: "absent" };
+          },
+          async cleanup(_ctx, r) {
+            callOrder.push(`${tag}:${r.id}`);
+            if (tag === "alpha" && r.id === "res-B") {
+              alphaEnteredB();
+              await alphaGate;
+            }
+          },
+        });
+        return reg;
+      };
+
+      const alphaPromise = recoverPendingJournal(s, {
+        target: scopeA.target,
+        registry: buildReg("alpha"),
+        expectedDeploymentId: "dep-1",
+        recoveryOwner: "alpha",
+        async resolveContext() {
+          return { ok: true, ctx: null };
+        },
+      });
+      await alphaInB;
+
+      // Beta runs while Alpha is busy on B: skips claimed B, cleans & purges A, releases A's claim
+      const betaReport = await recoverPendingJournal(s, {
+        target: scopeA.target,
+        registry: buildReg("beta"),
+        expectedDeploymentId: "dep-1",
+        recoveryOwner: "beta",
+        async resolveContext() {
+          return { ok: true, ctx: null };
+        },
+      });
+
+      // Alpha finishes B, then acquires A's claim and reloads fresh journal -> A is empty, skips cleanly
+      resumeAlpha();
+      const alphaReport = await alphaPromise;
+
+      assert.deepEqual(callOrder, ["alpha:res-B", "beta:res-A"]);
+      assert.equal(alphaReport.ok, true);
+      assert.equal(alphaReport.cleaned, 1);
+      assert.equal(betaReport.cleaned, 1);
+      assert.equal(alphaReport.cleaned + betaReport.cleaned, 2);
+      assert.deepEqual(inspectState(s), { locks: [], journal: [] });
+      assert.equal(inspectRecoveryClaims(s).length, 0);
+    } finally {
+      s.close();
+    }
+  }
+
+  // --- 2b. Partial purge while waiting: only remaining entries execute in latest dependency order ---
+  {
+    const s = new State(":memory:");
+    try {
+      const scopeA = { ...scope(), runId: "run-part-A" };
+      const scopeB = { ...scope(), runId: "run-part-B" };
+      const runKeyA = key(scopeA);
+      const runKeyB = key(scopeB);
+      const p = pool(s, twoAccounts);
+      const leasesA = await p.acquire(scopeA, { a: { capabilities: ["A"] } });
+      await p.release(scopeA, Object.values(leasesA), "quarantine");
+      const leasesB = await p.acquire(scopeB, { b: { capabilities: ["B"] } });
+      await p.release(scopeB, Object.values(leasesB), "quarantine");
+
+      // Run A: parent + child1 (depends on parent) + child2 (depends on parent); Run B: blocker
+      s.db.prepare("INSERT INTO journal VALUES(?,?,?,?,?)").run("m-parent", runKeyA, "item", leasesA.a.accountRef, "parent");
+      s.db.prepare("INSERT INTO journal_meta VALUES(?,?,?,?,?,?)").run("m-parent", "1.0.0", "dep-1", null, "{}", Date.now());
+      s.db.prepare("INSERT INTO journal VALUES(?,?,?,?,?)").run("m-child1", runKeyA, "item", leasesA.a.accountRef, "child1");
+      s.db.prepare("INSERT INTO journal_meta VALUES(?,?,?,?,?,?)").run("m-child1", "1.0.0", "dep-1", JSON.stringify(["m-parent"]), "{}", Date.now());
+      s.db.prepare("INSERT INTO journal VALUES(?,?,?,?,?)").run("m-child2", runKeyA, "item", leasesA.a.accountRef, "child2");
+      s.db.prepare("INSERT INTO journal_meta VALUES(?,?,?,?,?,?)").run("m-child2", "1.0.0", "dep-1", JSON.stringify(["m-parent"]), "{}", Date.now());
+      s.db.prepare("INSERT INTO journal VALUES(?,?,?,?,?)").run("m-B", runKeyB, "item", leasesB.b.accountRef, "res-B");
+      s.db.prepare("INSERT INTO journal_meta VALUES(?,?,?,?,?,?)").run("m-B", "1.0.0", "dep-1", null, "{}", Date.now());
+
+      const cleanedIds: string[] = [];
+      const reg = new ResourceRegistry<null>();
+      reg.register({
+        kind: "item",
+        version: "1.0.0",
+        async create() {
+          return { id: "x", data: {} };
+        },
+        async reconcile() {
+          return { status: "absent" };
+        },
+        async cleanup(_ctx, r) {
+          cleanedIds.push(r.id);
+          if (r.id === "res-B") {
+            // While Alpha is cleaning B, another process purges child1 from run A
+            s.db.prepare("DELETE FROM journal WHERE marker=?").run("m-child1");
+            s.db.prepare("DELETE FROM journal_meta WHERE marker=?").run("m-child1");
+          }
+        },
+      });
+
+      const report = await recoverPendingJournal(s, {
+        target: scopeA.target,
+        registry: reg,
+        expectedDeploymentId: "dep-1",
+        async resolveContext() {
+          return { ok: true, ctx: null };
+        },
+      });
+      assert.equal(report.ok, true);
+      assert.equal(report.cleaned, 3);
+      assert.deepEqual(cleanedIds, ["res-B", "child2", "parent"]);
+      assert.deepEqual(inspectState(s), { locks: [], journal: [] });
+    } finally {
+      s.close();
+    }
+  }
+
+  // --- 2c. Two independent OS processes sharing a SQLite file, coordinated deterministically via stdio signals ---
+  {
+    const dir = mkdtempSync(join(tmpdir(), "matp-rec-2proc-"));
+    const dbPath = join(dir, "runs.db");
+    try {
+      const s = new State(dbPath);
+      const scopeA = { ...scope(), runId: "proc-run-A" };
+      const scopeB = { ...scope(), runId: "proc-run-B" };
+      const runKeyA = key(scopeA);
+      const runKeyB = key(scopeB);
+      const p = pool(s, twoAccounts);
+      const leasesA = await p.acquire(scopeA, { a: { capabilities: ["A"] } });
+      await p.release(scopeA, Object.values(leasesA), "quarantine");
+      const leasesB = await p.acquire(scopeB, { b: { capabilities: ["B"] } });
+      await p.release(scopeB, Object.values(leasesB), "quarantine");
+
+      s.db.prepare("INSERT INTO journal VALUES(?,?,?,?,?)").run("m-pA", runKeyA, "item", leasesA.a.accountRef, "res-A");
+      s.db.prepare("INSERT INTO journal_meta VALUES(?,?,?,?,?,?)").run("m-pA", "1.0.0", "dep-1", null, "{}", Date.now());
+      s.db.prepare("INSERT INTO journal VALUES(?,?,?,?,?)").run("m-pB", runKeyB, "item", leasesB.b.accountRef, "res-B");
+      s.db.prepare("INSERT INTO journal_meta VALUES(?,?,?,?,?,?)").run("m-pB", "1.0.0", "dep-1", null, "{}", Date.now());
+      s.close();
+
+      const stateUrl = pathToFileURL(join(process.cwd(), "core/state.ts")).href;
+      const recoverUrl = pathToFileURL(join(process.cwd(), "core/recover.ts")).href;
+      const resourcesUrl = pathToFileURL(join(process.cwd(), "core/resources.ts")).href;
+      const workerScript = join(dir, "recover-worker.ts");
+      writeFileSync(
+        workerScript,
+        `
+import { createInterface } from "node:readline";
+import { State } from ${JSON.stringify(stateUrl)};
+import { recoverPendingJournal } from ${JSON.stringify(recoverUrl)};
+import { ResourceRegistry } from ${JSON.stringify(resourcesUrl)};
+
+const role = process.argv[2];
+const dbPath = process.argv[3];
+const pauseOnId = process.argv[4] || "";
+const cleanedIds = [];
+
+const waitForGo = () =>
+  new Promise((resolve) => {
+    const rl = createInterface({ input: process.stdin });
+    rl.on("line", (line) => {
+      if (line.trim() === "GO") {
+        rl.close();
+        resolve();
+      }
+    });
+  });
+
+const reg = new ResourceRegistry();
+reg.register({
+  kind: "item",
+  version: "1.0.0",
+  async create() { return { id: "x", data: {} }; },
+  async reconcile() { return { status: "absent" }; },
+  async cleanup(_ctx, r) {
+    cleanedIds.push(r.id);
+    if (pauseOnId && r.id === pauseOnId) {
+      console.log("PAUSED_ON:" + r.id);
+      await waitForGo();
+    }
+  },
+});
+
+const state = new State(dbPath);
+try {
+  const report = await recoverPendingJournal(state, {
+    target: ${JSON.stringify(scopeA.target)},
+    registry: reg,
+    expectedDeploymentId: "dep-1",
+    recoveryOwner: role,
+    async resolveContext() { return { ok: true, ctx: null }; },
+  });
+  console.log("RESULT:" + JSON.stringify({ role, cleanedIds, report }));
+} finally {
+  state.close();
+}
+`,
+        "utf8",
+      );
+
+      // Start Proc-Alpha (pauses while holding B's recovery claim)
+      const alphaProc = spawn(
+        process.execPath,
+        [workerScript, "proc-alpha", dbPath, "res-B"],
+        { cwd: process.cwd(), windowsHide: true, stdio: ["pipe", "pipe", "pipe"] },
+      );
+      let alphaOut = "";
+      let alphaErr = "";
+      alphaProc.stderr!.on("data", (d) => {
+        alphaErr += String(d);
+      });
+      await new Promise<void>((resolvePaused, rejectPaused) => {
+        const timer = setTimeout(
+          () => rejectPaused(new Error(`proc-alpha did not pause on res-B; out=${alphaOut} err=${alphaErr}`)),
+          10_000,
+        );
+        alphaProc.stdout!.on("data", (d) => {
+          alphaOut += String(d);
+          if (alphaOut.includes("PAUSED_ON:res-B")) {
+            clearTimeout(timer);
+            resolvePaused();
+          }
+        });
+        alphaProc.on("exit", (code) => {
+          if (!alphaOut.includes("PAUSED_ON:res-B")) {
+            clearTimeout(timer);
+            rejectPaused(new Error(`proc-alpha exited early (${code}); err=${alphaErr}`));
+          }
+        });
+      });
+
+      // Start Proc-Beta while Alpha holds B -> Beta skips B, cleans & purges A, releases A, exits
+      const betaProc = spawn(
+        process.execPath,
+        [workerScript, "proc-beta", dbPath],
+        { cwd: process.cwd(), windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let betaOut = "";
+      let betaErr = "";
+      betaProc.stdout!.on("data", (d) => {
+        betaOut += String(d);
+      });
+      betaProc.stderr!.on("data", (d) => {
+        betaErr += String(d);
+      });
+      const [betaCode] = await new Promise<[number | null]>((resolve) => {
+        betaProc.on("exit", (code) => resolve([code]));
+      });
+      assert.equal(betaCode, 0, `proc-beta failed: ${betaErr}`);
+
+      // Signal Proc-Alpha to finish B and advance to A
+      alphaProc.stdin!.write("GO\n");
+      alphaProc.stdin!.end();
+      const [alphaCode] = await new Promise<[number | null]>((resolve) => {
+        alphaProc.on("exit", (code) => resolve([code]));
+      });
+      assert.equal(alphaCode, 0, `proc-alpha failed: ${alphaErr}`);
+
+      const parseResult = (raw: string) => {
+        const line = raw
+          .split(/\r?\n/)
+          .find((l) => l.startsWith("RESULT:"));
+        assert.ok(line, `missing RESULT line in: ${raw}`);
+        return JSON.parse(line.slice("RESULT:".length));
+      };
+      const alphaRes = parseResult(alphaOut);
+      const betaRes = parseResult(betaOut);
+
+      assert.deepEqual(alphaRes.cleanedIds, ["res-B"]);
+      assert.deepEqual(betaRes.cleanedIds, ["res-A"]);
+      assert.equal(alphaRes.report.ok, true);
+      assert.equal(alphaRes.report.cleaned, 1);
+      assert.equal(betaRes.report.cleaned, 1);
+
+      const finalState = new State(dbPath);
+      try {
+        assert.deepEqual(inspectState(finalState), { locks: [], journal: [] });
+        assert.equal(inspectRecoveryClaims(finalState).length, 0);
+      } finally {
+        finalState.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });

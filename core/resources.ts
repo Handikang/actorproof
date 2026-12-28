@@ -177,8 +177,9 @@ export class ResourceRegistry<Ctx = unknown> {
     ctx: Ctx,
     kind: string,
     entry: ResourceReconcileInput,
-    options?: { handlerVersion?: string | null },
+    options?: { handlerVersion?: string | null; signal?: AbortSignal },
   ): Promise<ReconcileOutcome> {
+    options?.signal?.throwIfAborted();
     if (!this.has(kind)) {
       return {
         status: "unknown",
@@ -205,6 +206,7 @@ export class ResourceRegistry<Ctx = unknown> {
       signal?: AbortSignal;
     },
   ): Promise<void> {
+    options?.signal?.throwIfAborted();
     if (!this.has(resource.kind)) {
       throw new DiagnosticError(
         "NO_RESOURCE_HANDLER",
@@ -220,6 +222,7 @@ export class ResourceRegistry<Ctx = unknown> {
     }
     await handler.cleanup(ctx, resource, options?.meta);
     if (handler.verifyAbsent) {
+      options?.signal?.throwIfAborted();
       const absent = await waitUntilAbsent(
         () => handler.verifyAbsent!(ctx, resource, options?.meta),
         {
